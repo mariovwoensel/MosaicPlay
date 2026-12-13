@@ -1,0 +1,209 @@
+#!/bin/zsh
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_VERSION="${1:-13.0}"
+APP_PATH="$ROOT_DIR/MosaicPlay.app"
+VERSIONS_DIR="$ROOT_DIR/versions"
+BUILD_DIR="$ROOT_DIR/build"
+SOURCES_DIR="$ROOT_DIR/Sources"
+SPARKLE_DIR="$ROOT_DIR/Vendor/Sparkle"
+SPARKLE_FW="$SPARKLE_DIR/Sparkle.framework"
+ICON_GEN="$ROOT_DIR/scripts/generate_icon.js"
+ICON_SRC="$ROOT_DIR/icons/MosaicPlay 3.jpg"
+MODCACHE="${CLANG_MODULE_CACHE_PATH:-/tmp/swift_modcache}"
+
+SPARKLE_FEED_URL="https://github.com/mariovwoensel/MosaicPlay/releases/latest/download/appcast.xml"
+SPARKLE_PUBLIC_ED_KEY="z3c1hPeez91O2kLMY7I8emkZns43MwW4VI/AnnO05yg="
+
+if [[ ! -d "$SPARKLE_FW" ]]; then
+  echo "ERROR: Sparkle.framework not found at $SPARKLE_FW" >&2
+  echo "Run ./scripts/setup_sparkle.sh first to download and verify Sparkle." >&2
+  exit 1
+fi
+
+# Auto-archive current unedited MosaicPlay.app to versions/ before rebuilding a newer version
+if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
+  CURRENT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "")"
+  if [[ -n "$CURRENT_VER" && "$CURRENT_VER" != "$APP_VERSION" ]]; then
+    ARCHIVE_PATH="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app"
+    mkdir -p "$VERSIONS_DIR"
+    if [[ ! -d "$ARCHIVE_PATH" ]]; then
+      echo "Archiving current v${CURRENT_VER} -> $ARCHIVE_PATH"
+      cp -R "$APP_PATH" "$ARCHIVE_PATH"
+    fi
+  fi
+fi
+
+mkdir -p "$BUILD_DIR" "$MODCACHE"
+
+echo "1/5 Generating Retina AppIcon.icns from $(basename "$ICON_SRC")..."
+/usr/bin/osascript -l JavaScript "$ICON_GEN" "$BUILD_DIR/AppIcon.icns" "$ICON_SRC" >/dev/null
+
+echo "2/5 Compiling native Apple Silicon Swift + SwiftUI binary (arm64, v${APP_VERSION})..."
+rm -rf "$APP_PATH"
+mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" "$APP_PATH/Contents/Frameworks"
+
+TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
+  -O \
+  -whole-module-optimization \
+  -target arm64-apple-macosx14.0 \
+  -module-cache-path "$MODCACHE" \
+  -F "$SPARKLE_DIR" \
+  -framework AppKit \
+  -framework SwiftUI \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework QuartzCore \
+  -framework UniformTypeIdentifiers \
+  -framework Sparkle \
+  -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+  -o "$APP_PATH/Contents/MacOS/MosaicPlay" \
+  "$SOURCES_DIR/Models.swift" \
+  "$SOURCES_DIR/SwiftUIComponents.swift" \
+  "$SOURCES_DIR/MoveToApplications.swift" \
+  "$SOURCES_DIR/FFmpegSupport.swift" \
+  "$SOURCES_DIR/DividerView.swift" \
+  "$SOURCES_DIR/VideoTileView.swift" \
+  "$SOURCES_DIR/MosaicWorkspaceController.swift" \
+  "$SOURCES_DIR/main.swift"
+
+chmod 755 "$APP_PATH/Contents/MacOS/MosaicPlay"
+
+echo "3/5 Embedding Sparkle.framework (thinned to Apple Silicon arm64-only)..."
+EMBED_FW="$APP_PATH/Contents/Frameworks/Sparkle.framework"
+/usr/bin/ditto "$SPARKLE_FW" "$EMBED_FW"
+
+# Strip build-only headers/modules from embedded copy to keep bundle compact
+rm -rf "$EMBED_FW/Headers" "$EMBED_FW/PrivateHeaders" "$EMBED_FW/Modules" \
+       "$EMBED_FW/Versions/B/Headers" "$EMBED_FW/Versions/B/PrivateHeaders" "$EMBED_FW/Versions/B/Modules"
+
+# Patch embedded Sparkle English prompt phrasing: "available—you have" -> "available, you have"
+SPARKLE_STRINGS="$EMBED_FW/Versions/B/Resources/Base.lproj/Sparkle.strings"
+if [[ -f "$SPARKLE_STRINGS" ]]; then
+  /usr/bin/python3 - "$SPARKLE_STRINGS" <<'PY'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = plistlib.load(f)
+patched = 0
+for k, v in list(data.items()):
+    if isinstance(v, str) and "available\u2014you have" in v:
+        data[k] = v.replace("available\u2014you have", "available, you have")
+        patched += 1
+if patched == 0:
+    raise SystemExit("ERROR: Expected Sparkle prompt string not found in Base.lproj/Sparkle.strings")
+with open(path, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PY
+fi
+
+# Thin every universal binary inside Sparkle.framework to arm64-only
+for bin in \
+  "$EMBED_FW/Versions/B/Sparkle" \
+  "$EMBED_FW/Versions/B/Autoupdate" \
+  "$EMBED_FW/Versions/B/Updater.app/Contents/MacOS/Updater" \
+  "$EMBED_FW/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader" \
+  "$EMBED_FW/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer"; do
+  if /usr/bin/lipo -info "$bin" 2>/dev/null | grep -q "Non-fat"; then
+    continue
+  fi
+  /usr/bin/lipo -thin arm64 "$bin" -output "${bin}.arm64"
+  mv "${bin}.arm64" "$bin"
+  chmod 755 "$bin"
+done
+
+echo "4/5 Installing AppIcon.icns and Info.plist (Version ${APP_VERSION})..."
+cp "$BUILD_DIR/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
+
+cat << PLIST > "$APP_PATH/Contents/Info.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>MosaicPlay</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Video Files</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.mpeg-4</string>
+				<string>com.apple.quicktime-movie</string>
+				<string>public.movie</string>
+				<string>public.avi</string>
+				<string>public.mpeg</string>
+				<string>public.mpeg-2-transport-stream</string>
+				<string>org.matroska.mkv</string>
+				<string>org.webmproject.webm</string>
+				<string>com.microsoft.windows-media-wmv</string>
+				<string>com.adobe.flash-video</string>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>MosaicPlay</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.mosaicplay.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>MosaicPlay</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${APP_VERSION}</string>
+	<key>CFBundleVersion</key>
+	<string>${APP_VERSION}</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.video</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>SUFeedURL</key>
+	<string>${SPARKLE_FEED_URL}</string>
+	<key>SUPublicEDKey</key>
+	<string>${SPARKLE_PUBLIC_ED_KEY}</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+
+/usr/bin/plutil -lint "$APP_PATH/Contents/Info.plist"
+
+echo "5/5 Signing Sparkle.framework and MosaicPlay.app inside-out (ad-hoc, arm64)..."
+/usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/XPCServices/Downloader.xpc"
+/usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/XPCServices/Installer.xpc"
+/usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/Autoupdate"
+/usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/Updater.app"
+/usr/bin/codesign --force --sign - "$EMBED_FW"
+/usr/bin/codesign --force --sign - "$APP_PATH"
+/usr/bin/codesign --verify --deep --strict "$APP_PATH"
+
+rm -rf "$BUILD_DIR"
+echo "Done! Built: $APP_PATH (Version ${APP_VERSION}, Native Swift + SwiftUI + Sparkle 2, Apple Silicon arm64-only)"

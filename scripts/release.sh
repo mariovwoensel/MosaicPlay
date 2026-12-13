@@ -1,0 +1,68 @@
+#!/bin/zsh
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_PATH="$ROOT_DIR/MosaicPlay.app"
+SPARKLE_BIN="$ROOT_DIR/Vendor/Sparkle/bin"
+KEYCHAIN_ACCOUNT="mosaicplay"
+GITHUB_REPO="mariovwoensel/MosaicPlay"
+
+if [[ "${1:-}" == "--build" ]]; then
+  shift
+  "$ROOT_DIR/scripts/build.sh" "${1:-}"
+fi
+
+if [[ ! -d "$APP_PATH" || ! -f "$APP_PATH/Contents/Info.plist" ]]; then
+  echo "ERROR: MosaicPlay.app not found. Build it first with ./scripts/build.sh" >&2
+  exit 1
+fi
+
+APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
+TAG="${APP_VERSION}"
+RELEASE_DIR="$ROOT_DIR/releases/${APP_VERSION}"
+ZIP_NAME="MosaicPlay-${APP_VERSION}.zip"
+ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
+
+rm -rf "$RELEASE_DIR"
+mkdir -p "$RELEASE_DIR"
+
+echo "1/4 Verifying MosaicPlay.app code signature..."
+/usr/bin/codesign --verify --deep --strict "$APP_PATH"
+
+echo "2/4 Archiving MosaicPlay.app v${APP_VERSION} with Apple ditto..."
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
+
+echo "3/4 Generating Ed25519-signed appcast.xml for GitHub Release ${TAG}..."
+"$SPARKLE_BIN/generate_appcast" \
+  --account "$KEYCHAIN_ACCOUNT" \
+  --maximum-deltas 0 \
+  --download-url-prefix "https://github.com/${GITHUB_REPO}/releases/download/${TAG}/" \
+  --full-release-notes-url "https://github.com/${GITHUB_REPO}/releases/tag/${TAG}" \
+  --link "https://github.com/${GITHUB_REPO}" \
+  "$RELEASE_DIR"
+
+echo "4/4 Cryptographically verifying Ed25519 signature against ${ZIP_NAME}..."
+ED_SIG="$(/usr/bin/python3 - "$RELEASE_DIR/appcast.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+tree = ET.parse(sys.argv[1])
+root = tree.getroot()
+ns = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+enc = root.find(".//item/enclosure")
+sig = enc.attrib.get("{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature", "") if enc is not None else ""
+print(sig)
+PY
+)"
+if [[ -z "$ED_SIG" ]]; then
+  echo "ERROR: Could not extract sparkle:edSignature from appcast.xml" >&2
+  exit 1
+fi
+
+"$SPARKLE_BIN/sign_update" --account "$KEYCHAIN_ACCOUNT" --verify "$ZIP_PATH" "$ED_SIG"
+
+echo ""
+echo "Release ${TAG} is ready and Ed25519-verified!"
+echo "Folder: $RELEASE_DIR"
+echo "Upload these 2 files to GitHub Release tag '${TAG}' at:"
+echo "  https://github.com/${GITHUB_REPO}/releases/new?tag=${TAG}&title=MosaicPlay%20${APP_VERSION}"
+echo "  1) $ZIP_PATH"
+echo "  2) $RELEASE_DIR/appcast.xml"
