@@ -15,6 +15,7 @@ final class ToolbarHUDState {
     var hasGap: Bool = false
     var hasPool: Bool = false
     var isFullScreen: Bool = false
+    var isFloatingGrid: Bool = false
     var hoveredItemId: String? = nil
 }
 
@@ -35,6 +36,7 @@ struct FloatingToolbarActions {
     var onToggleFit: () -> Void
     var onToggleGap: () -> Void
     var onShuffle: () -> Void
+    var onToggleFloatingGrid: () -> Void
     var onToggleFullScreen: () -> Void
 }
 
@@ -43,8 +45,88 @@ struct FloatingToolbarView: View {
     let actions: FloatingToolbarActions
 
     private var isHoveringAdd: Bool { hud.hoveredItemId == "add" }
+    private var isHoveringExitGrid: Bool { hud.hoveredItemId == "floating-exit" }
 
     var body: some View {
+        if hud.isFloatingGrid {
+            floatingGridBody
+        } else {
+            fullToolbarBody
+        }
+    }
+
+    private var floatingGridBody: some View {
+        HStack(spacing: 4) {
+            FloatingGridIconButton(
+                id: "fg-play",
+                systemName: hud.isPlaying ? "pause.fill" : "play.fill",
+                tint: .white.opacity(0.94),
+                tooltip: "Play / Pause All (Space)",
+                hud: hud,
+                action: actions.onPlayPause
+            )
+            FloatingGridIconButton(
+                id: "fg-restart",
+                systemName: "backward.end.fill",
+                tint: .white.opacity(0.90),
+                tooltip: "Restart All From 0:00 (R)",
+                hud: hud,
+                action: actions.onRestart
+            )
+            FloatingGridIconButton(
+                id: "fg-mute",
+                systemName: hud.anyUnmuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                tint: (!hud.anyUnmuted && hud.hasLoadedVideos)
+                    ? Color(red: 1.0, green: 105 / 255, blue: 97 / 255, opacity: 0.95)
+                    : .white.opacity(0.92),
+                tooltip: "Mute / Unmute All (M)",
+                hud: hud,
+                action: actions.onMuteAll
+            )
+
+            Rectangle()
+                .fill(Color.white.opacity(0.18))
+                .frame(width: 1, height: 18)
+                .padding(.horizontal, 2)
+
+            Button(action: actions.onToggleFloatingGrid) {
+                Image(systemName: "pip.exit")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: isHoveringExitGrid ? 1.0 : 0.90))
+                    )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering { hud.hoveredItemId = "floating-exit" }
+                else if hud.hoveredItemId == "floating-exit" { hud.hoveredItemId = nil }
+            }
+            .help("Exit Floating Grid (P)")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 40)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.black.opacity(0.42))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .fixedSize()
+        .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var fullToolbarBody: some View {
         HStack(spacing: 5) {
             // Primary blue + icon button (matches 36x32 action buttons)
             Button(action: actions.onAdd) {
@@ -140,6 +222,14 @@ struct FloatingToolbarView: View {
                 action: actions.onShuffle
             )
             ToolbarIconButton(
+                id: "floating-grid",
+                systemName: "pip.enter",
+                tint: .white.opacity(0.92),
+                tooltip: "Floating Grid (P)",
+                hud: hud,
+                action: actions.onToggleFloatingGrid
+            )
+            ToolbarIconButton(
                 id: "fullscreen",
                 systemName: hud.isFullScreen
                     ? "arrow.down.right.and.arrow.up.left"
@@ -175,6 +265,36 @@ struct FloatingToolbarView: View {
             .fill(Color.white.opacity(0.18))
             .frame(width: 1, height: 22)
             .padding(.horizontal, 4)
+    }
+}
+
+private struct FloatingGridIconButton: View {
+    let id: String
+    let systemName: String
+    let tint: Color
+    let tooltip: String
+    let hud: ToolbarHUDState
+    let action: () -> Void
+
+    private var isHovering: Bool { hud.hoveredItemId == id }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 32, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.white.opacity(isHovering ? 0.14 : 0.0))
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hud.hoveredItemId = id }
+            else if hud.hoveredItemId == id { hud.hoveredItemId = nil }
+        }
+        .help(tooltip)
     }
 }
 
@@ -370,7 +490,7 @@ struct AboutMosaicPlayView: View {
 
                 Text(subtitleText)
                     .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.48))
+                    .foregroundStyle(.white.opacity(0.64))
             }
             .padding(.top, 10)
             Spacer(minLength: 0)

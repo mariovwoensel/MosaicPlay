@@ -130,11 +130,11 @@ enum MoveToApplicationsHelper {
         proc.arguments = [sourceURL.path, stagingURL.path]
         let errPipe = Pipe()
         let errCollector = BoundedPipeCollector(limit: 32_768)
-        errCollector.attach(to: errPipe)
         proc.standardError = errPipe
         try proc.run()
+        errCollector.startReading(from: errPipe)
         proc.waitUntilExit()
-        let errData = errCollector.finish(with: errPipe)
+        let errData = errCollector.waitAndFinish()
 
         guard proc.terminationStatus == 0 else {
             let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Copy failed"

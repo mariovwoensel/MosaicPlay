@@ -23,9 +23,11 @@ enum FFmpegError: LocalizedError {
     }
 }
 
-/// Thread-safe bounded collector that drains a subprocess Pipe asynchronously to prevent >64KB pipe deadlocks.
+/// Thread-safe bounded collector that drains a subprocess Pipe on a dedicated background reader until EOF.
+/// Avoids both >64KB pipe deadlocks and `readabilityHandler` vs `close()` Objective-C exception races.
 final class BoundedPipeCollector: @unchecked Sendable {
     private let lock = NSLock()
+    private let group = DispatchGroup()
     private var buffer = Data()
     private let limit: Int
 
@@ -33,23 +35,21 @@ final class BoundedPipeCollector: @unchecked Sendable {
         self.limit = limit
     }
 
-    func attach(to pipe: Pipe) {
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                self?.append(chunk)
+    /// Call immediately after `Process.run()` succeeds so the child owns the write end of `pipe`.
+    func startReading(from pipe: Pipe) {
+        let handle = pipe.fileHandleForReading
+        group.enter()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            defer { group.leave() }
+            while let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
+                append(chunk)
             }
         }
     }
 
-    func finish(with pipe: Pipe) -> Data {
-        pipe.fileHandleForReading.readabilityHandler = nil
-        if let remaining = try? pipe.fileHandleForReading.readToEnd(), !remaining.isEmpty {
-            append(remaining)
-        }
-        try? pipe.fileHandleForReading.close()
+    /// Waits for EOF after `Process.waitUntilExit()` and returns the bounded captured bytes.
+    func waitAndFinish() -> Data {
+        group.wait()
         lock.lock()
         defer { lock.unlock() }
         return buffer
@@ -216,27 +216,27 @@ enum FFmpegTranscoder {
         proc.arguments = ["-nostdin", "-version"]
         let pipe = Pipe()
         let collector = BoundedPipeCollector(limit: 16_384)
-        collector.attach(to: pipe)
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            collector.startReading(from: pipe)
             proc.waitUntilExit()
-            let data = collector.finish(with: pipe)
+            let data = collector.waitAndFinish()
             guard proc.terminationStatus == 0 else { return nil }
             guard let text = String(data: data, encoding: .utf8) else { return nil }
             return text.split(separator: "\n").first.map(String.init)
         } catch {
-            _ = collector.finish(with: pipe)
             return nil
         }
     }
 
-    /// Computes a deterministic SHA-256 cache key from path, file size, and modification date.
+    /// Computes a deterministic SHA-256 cache key from standardized path, file size, and modification date.
     static func cacheKey(for sourcePath: String) -> String {
+        let normalized = URL(fileURLWithPath: sourcePath).standardizedFileURL.path
         let fm = FileManager.default
-        var fingerprint = sourcePath
-        if let attrs = try? fm.attributesOfItem(atPath: sourcePath) {
+        var fingerprint = normalized
+        if let attrs = try? fm.attributesOfItem(atPath: normalized) {
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
             let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             fingerprint += "|\(size)|\(Int64(mtime))"
@@ -339,6 +339,21 @@ enum FFmpegTranscoder {
         }
     }
 
+    private static let minFreeDiskBytes: Int64 = 200 * 1024 * 1024 // 200 MB safety floor
+    private static let processTimeoutSeconds: TimeInterval = 300   // 5-minute safety timeout
+
+    private static func hasSufficientDiskSpace(at directory: URL) -> Bool {
+        if let vals = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important >= minFreeDiskBytes
+            }
+            if let basic = vals.volumeAvailableCapacity, basic > 0 {
+                return Int64(basic) >= minFreeDiskBytes
+            }
+        }
+        return true
+    }
+
     private static func performConversion(absSourcePath: String, cacheKey key: String, ffmpegPath: String) async throws -> URL {
         if let existing = cachedPlayableURL(for: absSourcePath) {
             return existing
@@ -346,6 +361,10 @@ enum FFmpegTranscoder {
 
         let fm = FileManager.default
         try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+        guard hasSufficientDiskSpace(at: cacheDirectory) else {
+            throw FFmpegError.conversionFailed("Not enough free disk space to convert this video.")
+        }
 
         let finalURL = cacheDirectory.appendingPathComponent("\(key).mp4")
         let partURL = cacheDirectory.appendingPathComponent("\(key)-\(UUID().uuidString).part.mp4")
@@ -439,6 +458,7 @@ enum FFmpegTranscoder {
     private static func runProcess(ffmpegPath: String, arguments: [String]) async throws -> (Bool, String) {
         try Task.checkCancellation()
         let box = FFmpegProcessBox()
+        let timedOutFlag = TimedOutFlag()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -448,34 +468,63 @@ enum FFmpegTranscoder {
                     proc.arguments = arguments
                     let errPipe = Pipe()
                     let collector = BoundedPipeCollector(limit: 65_536)
-                    collector.attach(to: errPipe)
                     proc.standardOutput = FileHandle.nullDevice
                     proc.standardError = errPipe
+
+                    let timeoutWork = DispatchWorkItem {
+                        timedOutFlag.markTimedOut()
+                        box.cancel()
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(
+                        deadline: .now() + processTimeoutSeconds,
+                        execute: timeoutWork
+                    )
 
                     do {
                         let launched = try box.start(proc)
                         guard launched else {
-                            _ = collector.finish(with: errPipe)
+                            timeoutWork.cancel()
                             continuation.resume(throwing: FFmpegError.cancelled)
                             return
                         }
+                        collector.startReading(from: errPipe)
                         proc.waitUntilExit()
-                        let errData = collector.finish(with: errPipe)
+                        timeoutWork.cancel()
+                        let errData = collector.waitAndFinish()
                         let errText = String(data: errData, encoding: .utf8)?
                             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        if Task.isCancelled {
+                        if timedOutFlag.isTimedOut {
+                            continuation.resume(throwing: FFmpegError.conversionFailed("FFmpeg conversion timed out."))
+                        } else if Task.isCancelled {
                             continuation.resume(throwing: FFmpegError.cancelled)
                         } else {
                             continuation.resume(returning: (proc.terminationStatus == 0, errText))
                         }
                     } catch {
-                        _ = collector.finish(with: errPipe)
+                        timeoutWork.cancel()
                         continuation.resume(throwing: error)
                     }
                 }
             }
         } onCancel: {
             box.cancel()
+        }
+    }
+
+    private final class TimedOutFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var timedOut = false
+
+        func markTimedOut() {
+            lock.lock()
+            timedOut = true
+            lock.unlock()
+        }
+
+        var isTimedOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return timedOut
         }
     }
 

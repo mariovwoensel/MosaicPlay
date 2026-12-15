@@ -2,10 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.0}"
+APP_VERSION="${1:-13.1}"
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
 VERSIONS_DIR="$ROOT_DIR/versions"
 BUILD_DIR="$ROOT_DIR/build"
+STAGE_APP="$BUILD_DIR/MosaicPlay.app"
 SOURCES_DIR="$ROOT_DIR/Sources"
 SPARKLE_DIR="$ROOT_DIR/Vendor/Sparkle"
 SPARKLE_FW="$SPARKLE_DIR/Sparkle.framework"
@@ -22,27 +23,15 @@ if [[ ! -d "$SPARKLE_FW" ]]; then
   exit 1
 fi
 
-# Auto-archive current unedited MosaicPlay.app to versions/ before rebuilding a newer version
-if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
-  CURRENT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "")"
-  if [[ -n "$CURRENT_VER" && "$CURRENT_VER" != "$APP_VERSION" ]]; then
-    ARCHIVE_PATH="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app"
-    mkdir -p "$VERSIONS_DIR"
-    if [[ ! -d "$ARCHIVE_PATH" ]]; then
-      echo "Archiving current v${CURRENT_VER} -> $ARCHIVE_PATH"
-      cp -R "$APP_PATH" "$ARCHIVE_PATH"
-    fi
-  fi
-fi
-
+trap 'rm -rf "$BUILD_DIR"' EXIT
+rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$MODCACHE"
 
 echo "1/5 Generating Retina AppIcon.icns from $(basename "$ICON_SRC")..."
 /usr/bin/osascript -l JavaScript "$ICON_GEN" "$BUILD_DIR/AppIcon.icns" "$ICON_SRC" >/dev/null
 
 echo "2/5 Compiling native Apple Silicon Swift + SwiftUI binary (arm64, v${APP_VERSION})..."
-rm -rf "$APP_PATH"
-mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" "$APP_PATH/Contents/Frameworks"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources" "$STAGE_APP/Contents/Frameworks"
 
 TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   -O \
@@ -58,7 +47,7 @@ TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   -framework UniformTypeIdentifiers \
   -framework Sparkle \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-  -o "$APP_PATH/Contents/MacOS/MosaicPlay" \
+  -o "$STAGE_APP/Contents/MacOS/MosaicPlay" \
   "$SOURCES_DIR/Models.swift" \
   "$SOURCES_DIR/SwiftUIComponents.swift" \
   "$SOURCES_DIR/MoveToApplications.swift" \
@@ -68,10 +57,10 @@ TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   "$SOURCES_DIR/MosaicWorkspaceController.swift" \
   "$SOURCES_DIR/main.swift"
 
-chmod 755 "$APP_PATH/Contents/MacOS/MosaicPlay"
+chmod 755 "$STAGE_APP/Contents/MacOS/MosaicPlay"
 
 echo "3/5 Embedding Sparkle.framework (thinned to Apple Silicon arm64-only)..."
-EMBED_FW="$APP_PATH/Contents/Frameworks/Sparkle.framework"
+EMBED_FW="$STAGE_APP/Contents/Frameworks/Sparkle.framework"
 /usr/bin/ditto "$SPARKLE_FW" "$EMBED_FW"
 
 # Strip build-only headers/modules from embedded copy to keep bundle compact
@@ -114,9 +103,9 @@ for bin in \
 done
 
 echo "4/5 Installing AppIcon.icns and Info.plist (Version ${APP_VERSION})..."
-cp "$BUILD_DIR/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
+cp "$BUILD_DIR/AppIcon.icns" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 
-cat << PLIST > "$APP_PATH/Contents/Info.plist"
+cat << PLIST > "$STAGE_APP/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -194,7 +183,7 @@ cat << PLIST > "$APP_PATH/Contents/Info.plist"
 </plist>
 PLIST
 
-/usr/bin/plutil -lint "$APP_PATH/Contents/Info.plist"
+/usr/bin/plutil -lint "$STAGE_APP/Contents/Info.plist"
 
 echo "5/5 Signing Sparkle.framework and MosaicPlay.app inside-out (ad-hoc, arm64)..."
 /usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/XPCServices/Downloader.xpc"
@@ -202,8 +191,22 @@ echo "5/5 Signing Sparkle.framework and MosaicPlay.app inside-out (ad-hoc, arm64
 /usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/Autoupdate"
 /usr/bin/codesign --force --sign - "$EMBED_FW/Versions/B/Updater.app"
 /usr/bin/codesign --force --sign - "$EMBED_FW"
-/usr/bin/codesign --force --sign - "$APP_PATH"
-/usr/bin/codesign --verify --deep --strict "$APP_PATH"
+/usr/bin/codesign --force --sign - "$STAGE_APP"
+/usr/bin/codesign --verify --deep --strict "$STAGE_APP"
 
-rm -rf "$BUILD_DIR"
+# Only archive previous unedited MosaicPlay.app and replace it after the new build compiles and verifies cleanly
+if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
+  CURRENT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "")"
+  if [[ -n "$CURRENT_VER" && "$CURRENT_VER" != "$APP_VERSION" ]]; then
+    ARCHIVE_PATH="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app"
+    mkdir -p "$VERSIONS_DIR"
+    if [[ ! -d "$ARCHIVE_PATH" ]]; then
+      echo "Archiving current v${CURRENT_VER} -> $ARCHIVE_PATH"
+      cp -R "$APP_PATH" "$ARCHIVE_PATH"
+    fi
+  fi
+fi
+
+rm -rf "$APP_PATH"
+mv "$STAGE_APP" "$APP_PATH"
 echo "Done! Built: $APP_PATH (Version ${APP_VERSION}, Native Swift + SwiftUI + Sparkle 2, Apple Silicon arm64-only)"

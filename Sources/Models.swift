@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.0"
+    static let fallbackVersion = "13.1"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -46,9 +46,9 @@ enum FitMode: String, Codable, Sendable {
 }
 
 enum LayoutPreset: String, CaseIterable, Identifiable, Sendable {
+    case threeCol    = "3col"
     case onePlusTwo  = "1+2"
     case onePlusFour = "1+4"
-    case threeCol    = "3col"
     case fourCol     = "4col"
     case twoByTwo    = "2x2"
     case threeByTwo  = "3x2"
@@ -97,6 +97,10 @@ struct TopDownRect: Sendable {
 
     func contains(_ pt: CGPoint) -> Bool {
         pt.x >= x && pt.x <= x + w && pt.y >= y && pt.y <= y + h
+    }
+
+    func containsHalfOpen(_ pt: CGPoint) -> Bool {
+        pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h
     }
 
     /// Converts top-down pixel rect to AppKit bottom-up NSRect using exact integer edges (zero sub-pixel seam).
@@ -449,7 +453,7 @@ enum BSPTree {
     }
 }
 
-// MARK: - Persistence Models (Compatible with v1–v6 JSON files)
+// MARK: - Window Frame Persistence
 
 struct SavedRect: Codable, Sendable {
     var x: Double
@@ -462,67 +466,6 @@ struct SavedWindowPrefs: Codable, Sendable {
     var version: Int = 1
     var isMaximized: Bool
     var frame: SavedRect
-}
-
-final class SavedTreeNode: Codable {
-    var type: String // "leaf" | "split"
-    // Leaf fields
-    var filePath: String?
-    var muted: Bool?
-    var fitMode: String?
-    var rate: Float?
-    var zoom: Double?
-    var panX: Double?
-    var panY: Double?
-    // Split fields
-    var direction: String?
-    var ratio: Double?
-    var defaultRatio: Double?
-    var first: SavedTreeNode?
-    var second: SavedTreeNode?
-
-    init(
-        filePath: String?,
-        muted: Bool,
-        fitMode: FitMode?,
-        rate: Float,
-        zoom: CGFloat,
-        panX: CGFloat,
-        panY: CGFloat
-    ) {
-        self.type = "leaf"
-        self.filePath = filePath
-        self.muted = muted
-        self.fitMode = fitMode?.rawValue
-        self.rate = rate
-        self.zoom = Double(zoom)
-        self.panX = Double(panX)
-        self.panY = Double(panY)
-    }
-
-    init(
-        direction: SplitDirection,
-        ratio: CGFloat,
-        defaultRatio: CGFloat,
-        first: SavedTreeNode,
-        second: SavedTreeNode
-    ) {
-        self.type = "split"
-        self.direction = direction.rawValue
-        self.ratio = Double(ratio)
-        self.defaultRatio = Double(defaultRatio)
-        self.first = first
-        self.second = second
-    }
-}
-
-struct SavedSession: Codable {
-    var version: Int = 1
-    var activePreset: String?
-    var globalFitMode: String
-    var gapPx: Double
-    var tree: SavedTreeNode
-    var videoPool: [String]
 }
 
 // MARK: - File & Formatting Helpers

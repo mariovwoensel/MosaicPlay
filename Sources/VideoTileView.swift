@@ -9,6 +9,7 @@ protocol VideoTileDelegate: AnyObject {
     var globalPlaying: Bool { get }
     var globalRate: Float { get }
     var isFullScreen: Bool { get }
+    var isFloatingGrid: Bool { get }
     var totalTileCount: Int { get }
     var loadedTiles: [VideoTileController] { get }
     var scrubbingTileId: String? { get set }
@@ -41,9 +42,9 @@ protocol VideoTileDelegate: AnyObject {
     func tileDidEndPan(_ tileId: String)
     func tileDidWakeHUD()
     func tileDidUpdateScrubState()
-    func tileDidChangeSessionState()
     func tileDidUpdateToolbar()
     func tileDidShowToast(_ message: String)
+    func tileDidRequestExitFloatingGrid()
 }
 
 // MARK: - Helper UI Factories
@@ -159,7 +160,6 @@ final class MosaicTileView: NSView {
             ctrl.delegate?.tileDidPinchZoom(ctrl.id, factor: deltaFactor)
         case .ended, .cancelled:
             lastPinchScale = 1.0
-            ctrl.delegate?.tileDidChangeSessionState()
         default:
             break
         }
@@ -174,6 +174,21 @@ final class MosaicTileView: NSView {
         let localPt = convert(event.locationInWindow, from: nil)
         let lx = localPt.x
         let ly = localPt.y
+
+        // Floating Grid interaction: drag anywhere on a loaded video to move window; double-click expands back
+        if delegate.isFloatingGrid {
+            if event.clickCount == 2 {
+                delegate.tileDidRequestExitFloatingGrid()
+                return
+            }
+            if ctrl.filePath == nil {
+                delegate.tileDidWakeHUD()
+                delegate.tileDidRequestFilePicker(ctrl.id)
+                return
+            }
+            delegate.performWindowDrag(with: event)
+            return
+        }
 
         // Allow native window dragging from top 28px titlebar strip in windowed mode
         if !delegate.isFullScreen, event.clickCount == 1 {
@@ -299,7 +314,6 @@ final class MosaicTileView: NSView {
             if pan.dragged {
                 NSCursor.arrow.set()
                 delegate.tileDidEndPan(ctrl.id)
-                delegate.tileDidChangeSessionState()
             } else if event.clickCount == 1 {
                 let td = delegate.convertWindowPointToCanvasTopDown(event.locationInWindow)
                 delegate.tileDidSingleClickToHide(atTopDown: td)
@@ -675,7 +689,7 @@ final class VideoTileController: NSObject {
 
     // MARK: Video Loading & Playback (AVFoundation + Optional FFmpeg Fallback)
 
-    func loadVideo(path: String, muted: Bool, skipSave: Bool = false) {
+    func loadVideo(path: String, muted: Bool) {
         unloadVideo()
 
         self.filePath = path
@@ -689,14 +703,14 @@ final class VideoTileController: NSObject {
 
         if MediaFiles.requiresFFmpeg(path) {
             if let cachedURL = FFmpegTranscoder.cachedPlayableURL(for: path) {
-                attachPlayableAsset(url: cachedURL, sourcePath: path, muted: muted, skipSave: skipSave, allowFFmpegFallback: false)
+                attachPlayableAsset(url: cachedURL, sourcePath: path, muted: muted, allowFFmpegFallback: false)
                 return
             }
             guard let ffmpegPath = FFmpegTranscoder.locateFFmpeg() else {
                 unloadVideo()
                 return
             }
-            startFFmpegConversion(sourcePath: path, ffmpegPath: ffmpegPath, muted: muted, skipSave: skipSave)
+            startFFmpegConversion(sourcePath: path, ffmpegPath: ffmpegPath)
             return
         }
 
@@ -704,7 +718,6 @@ final class VideoTileController: NSObject {
             url: URL(fileURLWithPath: path),
             sourcePath: path,
             muted: muted,
-            skipSave: skipSave,
             allowFFmpegFallback: true
         )
     }
@@ -719,7 +732,7 @@ final class VideoTileController: NSObject {
         }
     }
 
-    private func startFFmpegConversion(sourcePath: String, ffmpegPath: String, muted: Bool, skipSave: Bool) {
+    private func startFFmpegConversion(sourcePath: String, ffmpegPath: String) {
         emptyOverlay.isHidden = true
         hoverTopBar.isHidden = true
         hoverBottomBar.isHidden = true
@@ -739,7 +752,6 @@ final class VideoTileController: NSObject {
                     url: playableURL,
                     sourcePath: expectedPath,
                     muted: self.muted,
-                    skipSave: skipSave,
                     allowFFmpegFallback: false
                 )
             } catch is CancellationError {
@@ -755,7 +767,7 @@ final class VideoTileController: NSObject {
         }
     }
 
-    private func attachPlayableAsset(url: URL, sourcePath: String, muted: Bool, skipSave: Bool, allowFFmpegFallback: Bool) {
+    private func attachPlayableAsset(url: URL, sourcePath: String, muted: Bool, allowFFmpegFallback: Bool) {
         self.filePath = sourcePath
         self.playbackPath = url.path
         self.muted = muted
@@ -788,23 +800,34 @@ final class VideoTileController: NSObject {
 
         // Load exact video display aspect ratio (with preferredTransform for vertical TikToks) and duration asynchronously
         let loadedPath = sourcePath
+        let fileName = (sourcePath as NSString).lastPathComponent
         metadataTask = Task { @MainActor [weak self] in
             guard let self, self.filePath == loadedPath else { return }
             do {
                 let (playable, tracks, dur) = try await avAsset.load(.isPlayable, .tracks, .duration)
                 guard !Task.isCancelled, self.filePath == loadedPath else { return }
 
-                // If a .mp4/.mov uses an unsupported codec and optional FFmpeg is available, auto-convert seamlessly
-                if !playable, allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
-                    self.player?.pause()
-                    self.looper?.disableLooping()
-                    self.player?.removeAllItems()
-                    self.playerLayer?.removeFromSuperlayer()
-                    self.asset = nil
-                    self.player = nil
-                    self.looper = nil
-                    self.playerLayer = nil
-                    self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath, muted: self.muted, skipSave: skipSave)
+                let videoTrack = tracks.first(where: { $0.mediaType == .video })
+
+                // If a .mp4/.mov uses an unsupported codec (or has no playable video), auto-convert with FFmpeg if installed, or show a clear error
+                if !playable || videoTrack == nil {
+                    if allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
+                        self.player?.pause()
+                        self.looper?.disableLooping()
+                        self.player?.removeAllItems()
+                        self.playerLayer?.removeFromSuperlayer()
+                        self.asset = nil
+                        self.player = nil
+                        self.looper = nil
+                        self.playerLayer = nil
+                        self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
+                        return
+                    }
+                    self.unloadVideo()
+                    self.updateControlsUI()
+                    self.delegate?.tileDidUpdateToolbar()
+                    let hint = allowFFmpegFallback ? " — install optional FFmpeg or try another file" : ""
+                    self.delegate?.tileDidShowToast("Can't play \(fileName)\(hint)")
                     return
                 }
 
@@ -812,7 +835,7 @@ final class VideoTileController: NSObject {
                 if durSec.isFinite && durSec > 0 {
                     self.lastKnownDuration = durSec
                 }
-                if let videoTrack = tracks.first(where: { $0.mediaType == .video }) {
+                if let videoTrack {
                     let (natSize, transform) = try await videoTrack.load(.naturalSize, .preferredTransform)
                     guard !Task.isCancelled, self.filePath == loadedPath else { return }
                     let w = abs(natSize.width * transform.a + natSize.height * transform.c)
@@ -824,7 +847,23 @@ final class VideoTileController: NSObject {
                 }
                 self.updateScrubVisual()
             } catch {
-                // Keep default 9:16 aspect if metadata cannot be read
+                guard !Task.isCancelled, self.filePath == loadedPath else { return }
+                if allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
+                    self.player?.pause()
+                    self.looper?.disableLooping()
+                    self.player?.removeAllItems()
+                    self.playerLayer?.removeFromSuperlayer()
+                    self.asset = nil
+                    self.player = nil
+                    self.looper = nil
+                    self.playerLayer = nil
+                    self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
+                    return
+                }
+                self.unloadVideo()
+                self.updateControlsUI()
+                self.delegate?.tileDidUpdateToolbar()
+                self.delegate?.tileDidShowToast("Can't play \(fileName)")
             }
         }
 
@@ -834,9 +873,6 @@ final class VideoTileController: NSObject {
         updateControlsUI()
         delegate?.tileDidUpdateToolbar()
         delegate?.tileDidUpdateScrubState()
-        if !skipSave {
-            delegate?.tileDidChangeSessionState()
-        }
     }
 
     func unloadVideo() {
@@ -929,7 +965,7 @@ final class VideoTileController: NSObject {
     }
 
     func applyHoverVisual(_ hovered: Bool) {
-        if !loadingOverlay.isHidden {
+        if !loadingOverlay.isHidden || (delegate?.isFloatingGrid ?? false) {
             hoverTopBar.isHidden = true
             hoverBottomBar.isHidden = true
             return
@@ -1110,7 +1146,28 @@ final class VideoTileController: NSObject {
         let sepStride: CGFloat
         let sepH: CGFloat
 
-        if bW < 268 {
+        if bW < 148 {
+            groups = [
+                [btnMute],
+                [btnClose]
+            ]
+            btnSz = 24
+            iconPt = 12
+            btnGap = 1
+            sepStride = 6
+            sepH = 16
+        } else if bW < 212 {
+            groups = [
+                [btnMute],
+                [btnResetZoom],
+                [btnClose]
+            ]
+            btnSz = 24
+            iconPt = 12
+            btnGap = 1
+            sepStride = 6
+            sepH = 16
+        } else if bW < 268 {
             groups = [
                 [btnMute],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
