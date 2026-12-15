@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.1"
+    static let fallbackVersion = "13.2"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -45,43 +45,194 @@ enum FitMode: String, Codable, Sendable {
     case fit
 }
 
-enum LayoutPreset: String, CaseIterable, Identifiable, Sendable {
-    case threeCol    = "3col"
-    case onePlusTwo  = "1+2"
-    case onePlusFour = "1+4"
-    case fourCol     = "4col"
-    case twoByTwo    = "2x2"
-    case threeByTwo  = "3x2"
-    case fourByTwo   = "4x2"
+enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    // Default Top Bar (6)
+    case twoCol            = "2col"
+    case threeCol          = "3col"
+    case fourCol           = "4col"
+    case onePlusTwo        = "1+2"
+    case onePlusFour       = "1+4"
+    case twoByTwo          = "2x2"
+    // Default Layouts Menu (8)
+    case onePlusTwoStacked = "1+2s"
+    case twoRows           = "2row"
+    case centerStage       = "center3"
+    case cinemaThree       = "cinema4"
+    case centerCockpit     = "center5"
+    case threeByTwo        = "3x2"
+    case fourByTwo         = "4x2"
+    case threeByThree      = "3x3"
+
+    static let defaultPreset: LayoutPreset = .twoCol
+    static let defaultOrder: [LayoutPreset] = LayoutPreset.allCases
+    static let topBarCount: Int = 6
 
     var id: String { rawValue }
 
-    var label: String {
+    var tileCount: Int {
         switch self {
-        case .onePlusTwo:  return "1+2"
-        case .onePlusFour: return "1+4"
-        case .threeCol:    return "3Col"
-        case .fourCol:     return "4Col"
-        case .twoByTwo:    return "2×2"
-        case .threeByTwo:  return "3×2"
-        case .fourByTwo:   return "4×2"
+        case .twoCol, .twoRows:
+            return 2
+        case .threeCol, .onePlusTwo, .onePlusTwoStacked, .centerStage:
+            return 3
+        case .fourCol, .twoByTwo, .cinemaThree:
+            return 4
+        case .onePlusFour, .centerCockpit:
+            return 5
+        case .threeByTwo:
+            return 6
+        case .fourByTwo:
+            return 8
+        case .threeByThree:
+            return 9
         }
     }
 
     var menuTitle: String {
         switch self {
-        case .onePlusTwo:  return "1 Big + 2 Columns"
-        case .onePlusFour: return "1 Big + 2×2 Grid"
-        case .threeCol:    return "3 Columns"
-        case .fourCol:     return "4 Columns"
-        case .twoByTwo:    return "2×2 Grid"
-        case .threeByTwo:  return "3×2 Grid"
-        case .fourByTwo:   return "4×2 Grid"
+        case .twoCol:            return "2 Columns"
+        case .threeCol:          return "3 Columns"
+        case .fourCol:           return "4 Columns"
+        case .onePlusTwo:        return "1 Big + 2 Columns"
+        case .onePlusTwoStacked: return "1 Big + 2 Stacked"
+        case .onePlusFour:       return "1 Big + 2×2 Grid"
+        case .twoByTwo:          return "2×2 Grid"
+        case .twoRows:           return "2 Rows"
+        case .centerStage:       return "Center Stage"
+        case .cinemaThree:       return "Cinema + 3 Strip"
+        case .centerCockpit:     return "Center + 4 Sides"
+        case .threeByTwo:        return "3×2 Grid"
+        case .fourByTwo:         return "4×2 Grid"
+        case .threeByThree:      return "3×3 Grid"
         }
     }
 
     var tooltip: String {
         menuTitle
+    }
+
+    /// Normalized tile rectangles (x, y, w, h) in 0...1 top-down coordinates matching `BSPTree.buildPresetTree`.
+    var normalizedRects: [(CGFloat, CGFloat, CGFloat, CGFloat)] {
+        switch self {
+        case .twoCol:
+            return [
+                (0, 0, 0.5, 1),
+                (0.5, 0, 0.5, 1)
+            ]
+        case .twoRows:
+            return [
+                (0, 0, 1, 0.5),
+                (0, 0.5, 1, 0.5)
+            ]
+        case .threeCol:
+            return [
+                (0, 0, 1.0 / 3.0, 1),
+                (1.0 / 3.0, 0, 1.0 / 3.0, 1),
+                (2.0 / 3.0, 0, 1.0 / 3.0, 1)
+            ]
+        case .fourCol:
+            return [
+                (0, 0, 0.25, 1),
+                (0.25, 0, 0.25, 1),
+                (0.5, 0, 0.25, 1),
+                (0.75, 0, 0.25, 1)
+            ]
+        case .onePlusTwo:
+            return [
+                (0, 0, 0.5, 1),
+                (0.5, 0, 0.25, 1),
+                (0.75, 0, 0.25, 1)
+            ]
+        case .onePlusTwoStacked:
+            return [
+                (0, 0, 0.6, 1),
+                (0.6, 0, 0.4, 0.5),
+                (0.6, 0.5, 0.4, 0.5)
+            ]
+        case .onePlusFour:
+            return [
+                (0, 0, 0.5, 1),
+                (0.5, 0, 0.25, 0.5),
+                (0.75, 0, 0.25, 0.5),
+                (0.5, 0.5, 0.25, 0.5),
+                (0.75, 0.5, 0.25, 0.5)
+            ]
+        case .centerStage:
+            return [
+                (0, 0, 0.25, 1),
+                (0.25, 0, 0.5, 1),
+                (0.75, 0, 0.25, 1)
+            ]
+        case .cinemaThree:
+            return [
+                (0, 0, 1, 0.66),
+                (0, 0.66, 1.0 / 3.0, 0.34),
+                (1.0 / 3.0, 0.66, 1.0 / 3.0, 0.34),
+                (2.0 / 3.0, 0.66, 1.0 / 3.0, 0.34)
+            ]
+        case .centerCockpit:
+            return [
+                (0, 0, 0.25, 0.5),
+                (0, 0.5, 0.25, 0.5),
+                (0.25, 0, 0.5, 1),
+                (0.75, 0, 0.25, 0.5),
+                (0.75, 0.5, 0.25, 0.5)
+            ]
+        case .twoByTwo:
+            return [
+                (0, 0, 0.5, 0.5),
+                (0.5, 0, 0.5, 0.5),
+                (0, 0.5, 0.5, 0.5),
+                (0.5, 0.5, 0.5, 0.5)
+            ]
+        case .threeByTwo:
+            return [
+                (0, 0, 1.0 / 3.0, 0.5), (1.0 / 3.0, 0, 1.0 / 3.0, 0.5), (2.0 / 3.0, 0, 1.0 / 3.0, 0.5),
+                (0, 0.5, 1.0 / 3.0, 0.5), (1.0 / 3.0, 0.5, 1.0 / 3.0, 0.5), (2.0 / 3.0, 0.5, 1.0 / 3.0, 0.5)
+            ]
+        case .fourByTwo:
+            return [
+                (0, 0, 0.25, 0.5), (0.25, 0, 0.25, 0.5), (0.5, 0, 0.25, 0.5), (0.75, 0, 0.25, 0.5),
+                (0, 0.5, 0.25, 0.5), (0.25, 0.5, 0.25, 0.5), (0.5, 0.5, 0.25, 0.5), (0.75, 0.5, 0.25, 0.5)
+            ]
+        case .threeByThree:
+            return [
+                (0, 0, 1.0 / 3.0, 1.0 / 3.0), (1.0 / 3.0, 0, 1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 0, 1.0 / 3.0, 1.0 / 3.0),
+                (0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+                (0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (1.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+            ]
+        }
+    }
+
+    @MainActor
+    func makeMenuIconImage(width: CGFloat = 20, height: CGFloat = 14) -> NSImage {
+        let rects = normalizedRects
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
+            let pad: CGFloat = 1
+            let gap: CGFloat = 2
+            let innerW = width - pad * 2
+            let innerH = height - pad * 2
+            for r in rects {
+                let lg: CGFloat = r.0 > 0.001 ? gap * 0.5 : 0
+                let rg: CGFloat = (r.0 + r.2) < 0.995 ? gap * 0.5 : 0
+                let tg: CGFloat = r.1 > 0.001 ? gap * 0.5 : 0
+                let bg: CGFloat = (r.1 + r.3) < 0.995 ? gap * 0.5 : 0
+                let x = pad + r.0 * innerW + lg
+                let y = pad + r.1 * innerH + tg
+                let w = max(2, r.2 * innerW - lg - rg)
+                let h = max(2, r.3 * innerH - tg - bg)
+                let box = NSRect(x: x + 0.5, y: y + 0.5, width: max(1, w - 1), height: max(1, h - 1))
+                let path = NSBezierPath(roundedRect: box, xRadius: 1, yRadius: 1)
+                NSColor.labelColor.withAlphaComponent(0.18).setFill()
+                path.fill()
+                NSColor.labelColor.withAlphaComponent(0.92).setStroke()
+                path.lineWidth = 1
+                path.stroke()
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
     }
 }
 
@@ -393,12 +544,33 @@ enum BSPTree {
         }
 
         switch preset {
+        case .twoCol:
+            return makeSplit(
+                .horizontal, ratio: 0.5,
+                first: nextLeaf(),
+                second: nextLeaf(),
+                defaultRatio: 0.5
+            )
+        case .twoRows:
+            return makeSplit(
+                .vertical, ratio: 0.5,
+                first: nextLeaf(),
+                second: nextLeaf(),
+                defaultRatio: 0.5
+            )
         case .onePlusTwo:
             return makeSplit(
                 .horizontal, ratio: 0.5,
                 first: nextLeaf(),
                 second: makeSplit(.horizontal, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5),
                 defaultRatio: 0.5
+            )
+        case .onePlusTwoStacked:
+            return makeSplit(
+                .horizontal, ratio: 0.6,
+                first: nextLeaf(),
+                second: makeSplit(.vertical, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5),
+                defaultRatio: 0.6
             )
         case .onePlusFour:
             let big = nextLeaf()
@@ -409,6 +581,40 @@ enum BSPTree {
                 first: big,
                 second: makeSplit(.vertical, ratio: 0.5, first: topRow, second: botRow, defaultRatio: 0.5),
                 defaultRatio: 0.5
+            )
+        case .centerStage:
+            // Allocate hero first so the first loaded video always lands in the big center tile
+            let hero = nextLeaf()
+            let left = nextLeaf()
+            let right = nextLeaf()
+            return makeSplit(
+                .horizontal, ratio: 0.25,
+                first: left,
+                second: makeSplit(.horizontal, ratio: 2.0 / 3.0, first: hero, second: right, defaultRatio: 2.0 / 3.0),
+                defaultRatio: 0.25
+            )
+        case .cinemaThree:
+            let hero = nextLeaf()
+            let b1 = nextLeaf()
+            let b2 = nextLeaf()
+            let b3 = nextLeaf()
+            let bottomRow = makeSplit(
+                .horizontal, ratio: 1.0 / 3.0,
+                first: b1,
+                second: makeSplit(.horizontal, ratio: 0.5, first: b2, second: b3, defaultRatio: 0.5),
+                defaultRatio: 1.0 / 3.0
+            )
+            return makeSplit(.vertical, ratio: 0.66, first: hero, second: bottomRow, defaultRatio: 0.66)
+        case .centerCockpit:
+            // Allocate hero first so the first loaded video lands in the big center tile
+            let hero = nextLeaf()
+            let leftCol = makeSplit(.vertical, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5)
+            let rightCol = makeSplit(.vertical, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5)
+            return makeSplit(
+                .horizontal, ratio: 0.25,
+                first: leftCol,
+                second: makeSplit(.horizontal, ratio: 2.0 / 3.0, first: hero, second: rightCol, defaultRatio: 2.0 / 3.0),
+                defaultRatio: 0.25
             )
         case .threeCol:
             return makeSplit(
@@ -449,6 +655,21 @@ enum BSPTree {
                 defaultRatio: 0.5
             )
             return makeSplit(.vertical, ratio: 0.5, first: r1, second: r2, defaultRatio: 0.5)
+        case .threeByThree:
+            func makeRow3() -> LayoutNode {
+                makeSplit(
+                    .horizontal, ratio: 1.0 / 3.0,
+                    first: nextLeaf(),
+                    second: makeSplit(.horizontal, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5),
+                    defaultRatio: 1.0 / 3.0
+                )
+            }
+            return makeSplit(
+                .vertical, ratio: 1.0 / 3.0,
+                first: makeRow3(),
+                second: makeSplit(.vertical, ratio: 0.5, first: makeRow3(), second: makeRow3(), defaultRatio: 0.5),
+                defaultRatio: 1.0 / 3.0
+            )
         }
     }
 }
@@ -466,6 +687,58 @@ struct SavedWindowPrefs: Codable, Sendable {
     var version: Int = 1
     var isMaximized: Bool
     var frame: SavedRect
+}
+
+// MARK: - Custom Layout Order Persistence
+
+struct SavedLayoutOrder: Codable, Sendable {
+    var version: Int = 1
+    var order: [String]
+}
+
+enum LayoutOrderStore {
+    static var appSupportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent(AppConstants.appName, isDirectory: true)
+    }
+
+    static var fileURL: URL {
+        appSupportDir.appendingPathComponent("layouts.json")
+    }
+
+    static func sanitize(_ rawOrder: [String]) -> [LayoutPreset] {
+        var seen = Set<LayoutPreset>()
+        var result: [LayoutPreset] = []
+        for raw in rawOrder {
+            if let preset = LayoutPreset(rawValue: raw), seen.insert(preset).inserted {
+                result.append(preset)
+            }
+        }
+        for preset in LayoutPreset.defaultOrder where seen.insert(preset).inserted {
+            result.append(preset)
+        }
+        return result
+    }
+
+    static func load() -> [LayoutPreset] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let saved = try? JSONDecoder().decode(SavedLayoutOrder.self, from: data) else {
+            return LayoutPreset.defaultOrder
+        }
+        return sanitize(saved.order)
+    }
+
+    static func save(_ order: [LayoutPreset]) {
+        do {
+            try FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
+            let payload = SavedLayoutOrder(version: 1, order: order.map(\.rawValue))
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(payload)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {}
+    }
 }
 
 // MARK: - File & Formatting Helpers

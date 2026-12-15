@@ -1,0 +1,537 @@
+import AppKit
+import Foundation
+import Sparkle
+import SwiftUI
+
+@MainActor
+final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    var workspaces: [MosaicWorkspaceController] = []
+    let layoutOrderModel: LayoutOrderModel
+    var updaterController: SPUStandardUpdaterController?
+    var aboutWindow: NSWindow?
+    var customizeLayoutsWindow: NSWindow?
+    var layoutMenuRef: NSMenu?
+    var pendingStartupPaths: [String] = []
+    var isSmokeTest: Bool = false
+
+    init(isSmokeTest: Bool = false) {
+        self.isSmokeTest = isSmokeTest
+        self.layoutOrderModel = LayoutOrderModel(persistToDisk: !isSmokeTest)
+        super.init()
+        self.layoutOrderModel.onOrderChanged = { [weak self] in
+            self?.handleLayoutOrderChanged()
+        }
+    }
+
+    var activeWorkspace: MosaicWorkspaceController? {
+        if let keyWin = NSApp.keyWindow,
+           let match = workspaces.first(where: { $0.mainWindow === keyWin }) {
+            return match
+        }
+        if let mainWin = NSApp.mainWindow,
+           let match = workspaces.first(where: { $0.mainWindow === mainWin }) {
+            return match
+        }
+        return workspaces.last
+    }
+
+    // MARK: - Sparkle Updater
+
+    func setupUpdater(start: Bool) {
+        guard updaterController == nil else { return }
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: start,
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )
+    }
+
+    // MARK: - NSApplicationDelegate
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        if MoveToApplicationsHelper.promptAndMoveIfNeeded(appIcon: loadBundleAppIcon(), startupPaths: pendingStartupPaths) {
+            return
+        }
+        setupUpdater(start: true)
+        buildMainMenu()
+
+        let paths = pendingStartupPaths
+        pendingStartupPaths.removeAll()
+        let first = openNewWindow(withPaths: paths, activate: true)
+        NSApp.activate(ignoringOtherApps: true)
+        first.mainWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let paths = urls.map { $0.path }
+        guard !paths.isEmpty else { return }
+        if let ws = activeWorkspace, ws.mainWindow != nil && ws.rootNode != nil {
+            ws.distributeVideos(paths, targetTileId: nil)
+            NSApp.activate(ignoringOtherApps: true)
+            ws.mainWindow?.makeKeyAndOrderFront(nil)
+        } else if !workspaces.isEmpty {
+            pendingStartupPaths.append(contentsOf: paths)
+        } else {
+            pendingStartupPaths.append(contentsOf: paths)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        for ws in workspaces {
+            ws.cleanupResources(saveWindowPrefs: workspaces.count == 1 || ws === activeWorkspace)
+        }
+        workspaces.removeAll()
+    }
+
+    // MARK: - Multi-Window Lifecycle
+
+    @discardableResult
+    func openNewWindow(withPaths paths: [String] = [], activate: Bool = true) -> MosaicWorkspaceController {
+        let isAdditional = !workspaces.isEmpty
+        let cascadeSource = isAdditional ? activeWorkspace?.mainWindow : nil
+
+        let ws = MosaicWorkspaceController(
+            appDelegate: self,
+            layoutOrderModel: layoutOrderModel,
+            isSmokeTest: isSmokeTest
+        )
+        ws.buildMainWindow(cascadeFrom: cascadeSource)
+        if !isSmokeTest {
+            ws.startUITimer()
+        }
+        workspaces.append(ws)
+        updateWindowTitles()
+
+        if activate && !isSmokeTest {
+            ws.mainWindow?.makeKeyAndOrderFront(nil)
+        }
+        if !paths.isEmpty {
+            ws.distributeVideos(paths, targetTileId: nil)
+        }
+        return ws
+    }
+
+    func workspaceDidClose(_ ws: MosaicWorkspaceController) {
+        let wasLast = (workspaces.count <= 1)
+        ws.cleanupResources(saveWindowPrefs: wasLast)
+        workspaces.removeAll { $0 === ws }
+        updateWindowTitles()
+
+        // Quit when the last remaining MosaicPlay workspace window is closed
+        if workspaces.isEmpty && !isSmokeTest {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func updateWindowTitles() {
+        if workspaces.count <= 1 {
+            workspaces.first?.mainWindow?.title = AppConstants.appName
+        } else {
+            for (idx, ws) in workspaces.enumerated() {
+                ws.mainWindow?.title = "\(AppConstants.appName) \(idx + 1)"
+            }
+        }
+    }
+
+    func handleLayoutOrderChanged() {
+        rebuildLayoutMenu()
+        for ws in workspaces {
+            ws.syncLayoutOrder()
+        }
+    }
+
+    // MARK: - Native Application Menu Bar
+
+    func buildMainMenu() {
+        let mainMenu = NSMenu(title: "MainMenu")
+
+        func addItem(_ menu: NSMenu, title: String, action: Selector, key: String = "", mods: NSEvent.ModifierFlags? = nil, represented: Any? = nil, target: AnyObject? = self) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = target
+            if let mods { item.keyEquivalentModifierMask = mods }
+            if let represented { item.representedObject = represented }
+            menu.addItem(item)
+        }
+
+        // MosaicPlay menu
+        let appItem = NSMenuItem(title: AppConstants.appName, action: nil, keyEquivalent: "")
+        let appMenu = NSMenu(title: AppConstants.appName)
+        addItem(appMenu, title: "About \(AppConstants.appName)", action: #selector(menuAbout))
+        addItem(appMenu, title: "Check for Updates…", action: #selector(menuCheckForUpdates(_:)))
+        appMenu.addItem(.separator())
+        addItem(appMenu, title: "Hide \(AppConstants.appName)", action: #selector(NSApplication.hide(_:)), key: "h", target: NSApp)
+        addItem(appMenu, title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), key: "h", mods: [.command, .option], target: NSApp)
+        appMenu.addItem(.separator())
+        addItem(appMenu, title: "Quit \(AppConstants.appName)", action: #selector(menuQuit), key: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        // File menu
+        let fileItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
+        let fileMenu = NSMenu(title: "File")
+        addItem(fileMenu, title: "New Window", action: #selector(menuNewWindow), key: "n")
+        fileMenu.addItem(.separator())
+        addItem(fileMenu, title: "Add Videos…", action: #selector(menuOpenFiles))
+        addItem(fileMenu, title: "Open Folder of Videos…", action: #selector(menuOpenFolder))
+        fileMenu.addItem(.separator())
+        addItem(fileMenu, title: "Clear All Videos", action: #selector(menuClearAll))
+        addItem(fileMenu, title: "FFmpeg Video Support…", action: #selector(menuFFmpegSupport))
+        fileMenu.addItem(.separator())
+        addItem(fileMenu, title: "Close Window", action: #selector(NSWindow.performClose(_:)), key: "w", target: nil)
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
+
+        // Layout menu (populated dynamically from layoutOrderModel)
+        let layoutItem = NSMenuItem(title: "Layout", action: nil, keyEquivalent: "")
+        let layoutMenu = NSMenu(title: "Layout")
+        self.layoutMenuRef = layoutMenu
+        rebuildLayoutMenu()
+        layoutItem.submenu = layoutMenu
+        mainMenu.addItem(layoutItem)
+
+        // Playback menu
+        let playItem = NSMenuItem(title: "Playback", action: nil, keyEquivalent: "")
+        let playMenu = NSMenu(title: "Playback")
+        addItem(playMenu, title: "Play / Pause All (Space)", action: #selector(menuPlayPause))
+        addItem(playMenu, title: "Restart All From 0:00 (R)", action: #selector(menuRestartAll))
+        addItem(playMenu, title: "Mute / Unmute All (M)", action: #selector(menuMuteAll))
+        playMenu.addItem(.separator())
+        addItem(playMenu, title: "Slower Speed ([)", action: #selector(menuSlower), key: "[")
+        addItem(playMenu, title: "Faster Speed (])", action: #selector(menuFaster), key: "]")
+        playMenu.addItem(.separator())
+        addItem(playMenu, title: "Shuffle / Load From Video Pool (N)", action: #selector(menuShuffle))
+        playItem.submenu = playMenu
+        mainMenu.addItem(playItem)
+
+        // View menu
+        let viewItem = NSMenuItem(title: "View", action: nil, keyEquivalent: "")
+        let viewMenu = NSMenu(title: "View")
+        addItem(viewMenu, title: "Zoom In", action: #selector(menuZoomIn), key: "+")
+        addItem(viewMenu, title: "Zoom Out", action: #selector(menuZoomOut), key: "-")
+        addItem(viewMenu, title: "Reset Zoom to 100%", action: #selector(menuResetZoomOnly), key: "0")
+        addItem(viewMenu, title: "Reset Zoom & Position", action: #selector(menuResetZoomPan))
+        viewMenu.addItem(.separator())
+        addItem(viewMenu, title: "Focus Active Video (S)", action: #selector(menuToggleFocus))
+        addItem(viewMenu, title: "Toggle Floating Grid (P)", action: #selector(menuToggleFloatingGrid))
+        addItem(viewMenu, title: "Toggle Fullscreen (F)", action: #selector(menuToggleFullScreen))
+        addItem(viewMenu, title: "Pin / Auto-Hide Toolbar (T)", action: #selector(menuPinHUD))
+        viewItem.submenu = viewMenu
+        mainMenu.addItem(viewItem)
+
+        // Window menu (lists open MosaicPlay windows automatically)
+        let windowItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu(title: "Window")
+        addItem(windowMenu, title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), key: "m", target: nil)
+        addItem(windowMenu, title: "Zoom", action: #selector(NSWindow.performZoom(_:)), target: nil)
+        windowMenu.addItem(.separator())
+        addItem(windowMenu, title: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), target: NSApp)
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    func rebuildLayoutMenu() {
+        guard let layoutMenu = layoutMenuRef else { return }
+        layoutMenu.removeAllItems()
+
+        func addPresetItem(_ preset: LayoutPreset) {
+            let item = NSMenuItem(title: preset.menuTitle, action: #selector(menuSelectPreset(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.image = preset.makeMenuIconImage()
+            layoutMenu.addItem(item)
+        }
+
+        func addItem(title: String, action: Selector, symbol: String? = nil) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+                img.isTemplate = true
+                item.image = img
+            }
+            layoutMenu.addItem(item)
+        }
+
+        for preset in layoutOrderModel.topBarPresets {
+            addPresetItem(preset)
+        }
+        layoutMenu.addItem(.separator())
+        for preset in layoutOrderModel.menuPresets {
+            addPresetItem(preset)
+        }
+        layoutMenu.addItem(.separator())
+        addItem(title: "Split Active Tile Left / Right", action: #selector(menuSplitH))
+        addItem(title: "Split Active Tile Top / Bottom", action: #selector(menuSplitV))
+        addItem(title: "Reset All Split Ratios", action: #selector(menuResetSplits))
+        addItem(title: "Reset to Default Layout", action: #selector(menuResetDefaultLayout))
+        layoutMenu.addItem(.separator())
+        addItem(title: "Toggle Seamless / Thin Borders (G)", action: #selector(menuToggleGap))
+        addItem(title: "Toggle Fill / Fit Aspect (C)", action: #selector(menuToggleFit))
+        layoutMenu.addItem(.separator())
+        addItem(title: "Customize Layouts…", action: #selector(menuCustomizeLayouts), symbol: "slider.horizontal.3")
+    }
+
+    // MARK: - Menu Validation & Actions
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(menuCheckForUpdates(_:)) {
+            return updaterController?.updater.canCheckForUpdates ?? false
+        }
+        if menuItem.action == #selector(menuSelectPreset(_:)),
+           let raw = menuItem.representedObject as? String {
+            menuItem.state = (activeWorkspace?.activePreset?.rawValue == raw) ? .on : .off
+            return activeWorkspace != nil
+        }
+        if menuItem.action == #selector(menuToggleFocus) {
+            if let ws = activeWorkspace {
+                menuItem.title = ws.focusedTileId != nil ? "Exit Focus (S)" : "Focus Active Video (S)"
+                if ws.focusedTileId != nil { return true }
+                if let tid = ws.activeTileId(), ws.tilesById[tid]?.filePath != nil { return true }
+                return false
+            }
+            return false
+        }
+        return true
+    }
+
+    @objc private func menuAbout() { showAboutWindow() }
+    @objc private func menuCheckForUpdates(_ sender: Any?) {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.setCursorHidden(false)
+        updaterController?.checkForUpdates(sender)
+    }
+    @objc private func menuQuit() {
+        for ws in workspaces {
+            ws.cleanupResources(saveWindowPrefs: workspaces.count == 1 || ws === activeWorkspace)
+        }
+        workspaces.removeAll()
+        NSApp.terminate(nil)
+    }
+    @objc private func menuNewWindow() {
+        _ = openNewWindow(withPaths: [], activate: true)
+    }
+    @objc private func menuOpenFiles() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.openFilePicker(forTileId: nil, foldersOnly: false)
+    }
+    @objc private func menuOpenFolder() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.openFilePicker(forTileId: nil, foldersOnly: true)
+    }
+    @objc private func menuClearAll() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.clearAllVideos()
+    }
+    @objc private func menuFFmpegSupport() {
+        guard let ws = activeWorkspace else {
+            _ = FFmpegDialog.show(missingFormatHint: nil, appIcon: loadBundleAppIcon())
+            return
+        }
+        ws.wakeHUD()
+        ws.modalOpen = true
+        ws.setCursorHidden(false)
+        let configured = FFmpegDialog.show(missingFormatHint: nil, appIcon: loadBundleAppIcon())
+        ws.modalOpen = false
+        ws.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+        if configured {
+            ws.showToast("FFmpeg configured — all video formats enabled!")
+        }
+    }
+    @objc private func menuSplitH() {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let id = ws.activeTileId() { _ = ws.splitTile(id, direction: .horizontal) }
+    }
+    @objc private func menuSplitV() {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let id = ws.activeTileId() { _ = ws.splitTile(id, direction: .vertical) }
+    }
+    @objc private func menuResetSplits() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.resetAllSplits()
+    }
+    @objc private func menuResetDefaultLayout() {
+        activeWorkspace?.resetToDefaultLayout()
+    }
+    @objc private func menuCustomizeLayouts() {
+        showCustomizeLayoutsWindow()
+    }
+    @objc private func menuToggleGap() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleGapMode()
+    }
+    @objc private func menuToggleFit() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleGlobalFitMode()
+    }
+    @objc private func menuPlayPause() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleGlobalPlayPause()
+    }
+    @objc private func menuRestartAll() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.restartAllVideos()
+    }
+    @objc private func menuMuteAll() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleMuteAll()
+    }
+    @objc private func menuSlower() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.stepGlobalRate(-1)
+    }
+    @objc private func menuFaster() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.stepGlobalRate(1)
+    }
+    @objc private func menuShuffle() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.shuffleFromPool()
+    }
+    @objc private func menuZoomIn() {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let id = ws.activeTileId() { ws.zoomTile(id, delta: AppConstants.zoomStep) }
+    }
+    @objc private func menuZoomOut() {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let id = ws.activeTileId() { ws.zoomTile(id, delta: -AppConstants.zoomStep) }
+    }
+    @objc private func menuResetZoomOnly() {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let id = ws.activeTileId(), let t = ws.tilesById[id], t.filePath != nil, abs(t.zoom - 1.0) > 0.01 {
+            ws.resetTileZoomOnly(id)
+        }
+    }
+    @objc private func menuResetZoomPan() {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let id = ws.activeTileId() { ws.resetTileZoomPan(id) }
+    }
+    @objc private func menuToggleFocus() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleFocusTile()
+    }
+    @objc private func menuToggleFloatingGrid() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleFloatingGrid()
+    }
+    @objc private func menuToggleFullScreen() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.toggleFullScreenSafely()
+    }
+    @objc private func menuPinHUD() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.togglePinHUD()
+    }
+    @objc private func menuSelectPreset(_ sender: NSMenuItem) {
+        guard let ws = activeWorkspace else { return }
+        ws.wakeHUD()
+        if let raw = sender.representedObject as? String, let preset = LayoutPreset(rawValue: raw) {
+            ws.applyPreset(preset, announce: true)
+        }
+    }
+
+    // MARK: - About & Customize Layouts Windows (SwiftUI)
+
+    func loadBundleAppIcon() -> NSImage? {
+        if let resPath = Bundle.main.resourcePath {
+            let icnsPath = (resPath as NSString).appendingPathComponent("AppIcon.icns")
+            if FileManager.default.fileExists(atPath: icnsPath),
+               let img = NSImage(contentsOfFile: icnsPath) {
+                return img
+            }
+        }
+        return NSApp.applicationIconImage
+    }
+
+    func showAboutWindow() {
+        activeWorkspace?.setCursorHidden(false)
+        if let existing = aboutWindow {
+            existing.center()
+            if !isSmokeTest { existing.makeKeyAndOrderFront(nil) }
+            return
+        }
+
+        let size = NSSize(width: 280, height: 234)
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "About \(AppConstants.appName)"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.appearance = NSAppearance(named: .vibrantDark)
+        win.isReleasedWhenClosed = false
+        win.isMovableByWindowBackground = true
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        win.standardWindowButton(.zoomButton)?.isHidden = true
+
+        let aboutView = AboutMosaicPlayView(
+            appIcon: loadBundleAppIcon(),
+            appName: AppConstants.appName,
+            versionText: "Version \(AppConstants.appVersion)",
+            subtitleText: "Built with Google Antigravity"
+        )
+        let host = NSHostingView(rootView: aboutView)
+        host.safeAreaRegions = []
+        host.frame = NSRect(origin: .zero, size: size)
+        win.contentView = host
+        win.center()
+
+        aboutWindow = win
+        if !isSmokeTest {
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func showCustomizeLayoutsWindow() {
+        activeWorkspace?.closeLayoutsMenu()
+        activeWorkspace?.setCursorHidden(false)
+        if let existing = customizeLayoutsWindow {
+            existing.center()
+            if !isSmokeTest { existing.makeKeyAndOrderFront(nil) }
+            return
+        }
+
+        let view = CustomizeLayoutsView(model: layoutOrderModel) { [weak self] in
+            self?.customizeLayoutsWindow?.close()
+        }
+        let host = NSHostingView(rootView: view)
+        host.safeAreaRegions = []
+        let fit = host.fittingSize
+        let size = NSSize(width: 540, height: max(424, ceil(fit.height)))
+        host.frame = NSRect(origin: .zero, size: size)
+
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Customize Layouts"
+        win.appearance = NSAppearance(named: .vibrantDark)
+        win.isReleasedWhenClosed = false
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        win.standardWindowButton(.zoomButton)?.isHidden = true
+        win.contentView = host
+        win.center()
+
+        customizeLayoutsWindow = win
+        if !isSmokeTest {
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+}

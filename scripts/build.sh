@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.1}"
+APP_VERSION="${1:-13.2}"
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
 VERSIONS_DIR="$ROOT_DIR/versions"
 BUILD_DIR="$ROOT_DIR/build"
@@ -55,6 +55,7 @@ TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   "$SOURCES_DIR/DividerView.swift" \
   "$SOURCES_DIR/VideoTileView.swift" \
   "$SOURCES_DIR/MosaicWorkspaceController.swift" \
+  "$SOURCES_DIR/MosaicAppDelegate.swift" \
   "$SOURCES_DIR/main.swift"
 
 chmod 755 "$STAGE_APP/Contents/MacOS/MosaicPlay"

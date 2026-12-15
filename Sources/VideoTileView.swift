@@ -10,6 +10,7 @@ protocol VideoTileDelegate: AnyObject {
     var globalRate: Float { get }
     var isFullScreen: Bool { get }
     var isFloatingGrid: Bool { get }
+    var focusedTileId: String? { get }
     var totalTileCount: Int { get }
     var loadedTiles: [VideoTileController] { get }
     var scrubbingTileId: String? { get set }
@@ -32,6 +33,7 @@ protocol VideoTileDelegate: AnyObject {
     func tileDidResetPan(_ tileId: String)
     func tileDidToggleFit(_ tileId: String)
     func tileDidSplit(_ tileId: String, direction: SplitDirection)
+    func tileDidToggleFocus(_ tileId: String)
     func tileDidRequestClose(_ tileId: String)
     func tileDidDoubleClick(_ tileId: String)
     func tileDidSwap(_ sourceId: String, with targetId: String)
@@ -105,6 +107,11 @@ private enum TileUIFactory {
 
 // MARK: - Drag / Swap / Pan Tracking States
 
+private enum PanAxis {
+    case horizontal
+    case vertical
+}
+
 private struct TileSwapDragState {
     let sourceTileId: String
     var targetTileId: String?
@@ -115,6 +122,8 @@ private struct TilePanDragState {
     let startPanX: CGFloat
     let startPanY: CGFloat
     var dragged: Bool = false
+    var dominantAxis: PanAxis? = nil
+    var diagonalUnlocked: Bool = false
 }
 
 // MARK: - Interactive Tile NSView
@@ -126,6 +135,10 @@ final class MosaicTileView: NSView {
     private var swapDrag: TileSwapDragState?
     private var panDrag: TilePanDragState?
     private var lastPinchScale: CGFloat = 1.0
+    private var scrollAccumX: CGFloat = 0
+    private var scrollAccumY: CGFloat = 0
+    private var scrollAxis: PanAxis? = nil
+    private var scrollDiagonalUnlocked: Bool = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -219,17 +232,17 @@ final class MosaicTileView: NSView {
             return
         }
 
-        // Double-click promotes tile to largest slot (or toggles play/pause if equal)
+        // Double-click always toggles play/pause for this video
         if event.clickCount == 2 {
             panDrag = nil
             delegate.tileDidDoubleClick(ctrl.id)
             return
         }
 
-        // Option-drag or dragging from bottom filename bar swaps two tiles
-        let optHeld = event.modifierFlags.contains(.option)
+        // Command-drag (⌘-drag) or dragging from bottom filename bar moves or swaps tiles (disabled while focused)
+        let cmdHeld = event.modifierFlags.contains(.command)
         let onBottomTitle = !ctrl.hoverBottomBar.isHidden && ly > 28 && ly <= 58 && lx >= 40
-        if optHeld || onBottomTitle {
+        if delegate.focusedTileId == nil, (cmdHeld || onBottomTitle) {
             delegate.tileDidWakeHUD()
             swapDrag = TileSwapDragState(sourceTileId: ctrl.id, targetTileId: nil)
             return
@@ -240,7 +253,9 @@ final class MosaicTileView: NSView {
             startWinPt: event.locationInWindow,
             startPanX: ctrl.panX,
             startPanY: ctrl.panY,
-            dragged: false
+            dragged: false,
+            dominantAxis: nil,
+            diagonalUnlocked: false
         )
     }
 
@@ -263,27 +278,141 @@ final class MosaicTileView: NSView {
             if let prev = prevTarget, prev != swap.targetTileId {
                 delegate.tileController(for: prev)?.setDropHighlight(visible: false)
             }
-            if let next = swap.targetTileId {
-                delegate.tileController(for: next)?.setDropHighlight(visible: true, label: "Drop to Swap")
+            if let next = swap.targetTileId, let targetCtrl = delegate.tileController(for: next) {
+                let label = targetCtrl.filePath != nil ? "Drop to Swap" : "Drop to Move"
+                targetCtrl.setDropHighlight(visible: true, label: label)
             }
             return
         }
 
         if var pan = panDrag {
-            let dx = event.locationInWindow.x - pan.startWinPt.x
-            let dy = event.locationInWindow.y - pan.startWinPt.y
-            if !pan.dragged && hypot(dx, dy) > 3 {
+            let rawDX = event.locationInWindow.x - pan.startWinPt.x
+            let rawDY = event.locationInWindow.y - pan.startWinPt.y
+            if !pan.dragged && hypot(rawDX, rawDY) > 3 {
                 pan.dragged = true
                 delegate.tileDidBeginPan(ctrl.id)
                 NSCursor.closedHand.set()
             }
             if pan.dragged {
-                ctrl.panX = pan.startPanX + dx
-                ctrl.panY = pan.startPanY + dy
+                let maxP = ctrl.currentMaxPanOffset()
+                let canX = maxP.x > 0.5
+                let canY = maxP.y > 0.5
+                var effDX: CGFloat = canX ? rawDX : 0
+                var effDY: CGFloat = canY ? rawDY : 0
+
+                if canX && canY {
+                    if event.modifierFlags.contains(.shift) {
+                        if abs(rawDX) >= abs(rawDY) {
+                            effDY = 0
+                        } else {
+                            effDX = 0
+                        }
+                    } else if !pan.diagonalUnlocked {
+                        if pan.dominantAxis == nil && hypot(rawDX, rawDY) >= 4 {
+                            pan.dominantAxis = abs(rawDX) >= abs(rawDY) ? .horizontal : .vertical
+                        }
+                        if pan.dominantAxis == .vertical {
+                            if abs(rawDX) < 12 { effDX = 0 }
+                            else { pan.diagonalUnlocked = true }
+                        } else if pan.dominantAxis == .horizontal {
+                            if abs(rawDY) < 12 { effDY = 0 }
+                            else { pan.diagonalUnlocked = true }
+                        }
+                    }
+                }
+
+                var nextX = pan.startPanX + effDX
+                var nextY = pan.startPanY + effDY
+                if canX && abs(nextX) <= 8 { nextX = 0 }
+                if canY && abs(nextY) <= 8 { nextY = 0 }
+
+                ctrl.panX = nextX
+                ctrl.panY = nextY
                 ctrl.updateVideoFrame()
                 ctrl.updateControlsUI()
             }
             panDrag = pan
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let ctrl = controller, let delegate = ctrl.delegate else { return }
+        guard ctrl.filePath != nil, ctrl.loadingOverlay.isHidden, !delegate.isFloatingGrid else { return }
+        guard event.hasPreciseScrollingDeltas else { return }
+
+        // Natural macOS trackpad swipe: right gives +deltaX, down gives +deltaY (AppKit panY is upward-positive)
+        applyTrackpadScroll(
+            deltaX: event.scrollingDeltaX,
+            deltaY: -event.scrollingDeltaY,
+            phase: event.phase,
+            momentumPhase: event.momentumPhase,
+            shiftHeld: event.modifierFlags.contains(.shift)
+        )
+    }
+
+    func applyTrackpadScroll(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        phase: NSEvent.Phase,
+        momentumPhase: NSEvent.Phase,
+        shiftHeld: Bool
+    ) {
+        guard let ctrl = controller, ctrl.filePath != nil, ctrl.loadingOverlay.isHidden else { return }
+
+        if phase == .began || phase == .mayBegin {
+            scrollAccumX = 0
+            scrollAccumY = 0
+            scrollAxis = nil
+            scrollDiagonalUnlocked = false
+        }
+
+        let maxP = ctrl.currentMaxPanOffset()
+        let canX = maxP.x > 0.5
+        let canY = maxP.y > 0.5
+
+        if canX || canY {
+            var effDX: CGFloat = canX ? deltaX : 0
+            var effDY: CGFloat = canY ? deltaY : 0
+
+            if canX && canY {
+                if momentumPhase.isEmpty {
+                    scrollAccumX += deltaX
+                    scrollAccumY += deltaY
+                    if shiftHeld {
+                        if scrollAxis == nil && hypot(scrollAccumX, scrollAccumY) >= 2 {
+                            scrollAxis = abs(scrollAccumX) >= abs(scrollAccumY) ? .horizontal : .vertical
+                        }
+                        if scrollAxis == .vertical { effDX = 0 }
+                        else if scrollAxis == .horizontal { effDY = 0 }
+                    } else if !scrollDiagonalUnlocked {
+                        if scrollAxis == nil && hypot(scrollAccumX, scrollAccumY) >= 3 {
+                            scrollAxis = abs(scrollAccumX) >= abs(scrollAccumY) ? .horizontal : .vertical
+                        }
+                        if scrollAxis == .vertical {
+                            if abs(scrollAccumX) < 12 { effDX = 0 }
+                            else { scrollDiagonalUnlocked = true }
+                        } else if scrollAxis == .horizontal {
+                            if abs(scrollAccumY) < 12 { effDY = 0 }
+                            else { scrollDiagonalUnlocked = true }
+                        }
+                    }
+                } else if !scrollDiagonalUnlocked {
+                    if scrollAxis == .vertical { effDX = 0 }
+                    else if scrollAxis == .horizontal { effDY = 0 }
+                }
+            }
+
+            if abs(effDX) > 0.001 || abs(effDY) > 0.001 {
+                ctrl.panX += effDX
+                ctrl.panY += effDY
+                ctrl.updateVideoFrame()
+                ctrl.updateControlsUI()
+            }
+        }
+
+        if momentumPhase == .ended || momentumPhase == .cancelled || (phase == .cancelled && momentumPhase.isEmpty) {
+            scrollAxis = nil
+            scrollDiagonalUnlocked = false
         }
     }
 
@@ -393,6 +522,7 @@ final class VideoTileController: NSObject {
     let btnFit: NSButton
     let btnSplitH: NSButton
     let btnSplitV: NSButton
+    let btnFocus: NSButton
     let btnClose: NSButton
     let topBtns: [NSButton]
     let hoverPillSeps: [NSView]
@@ -476,6 +606,7 @@ final class VideoTileController: NSObject {
         self.btnFit = TileUIFactory.makeIconButton(symbol: "aspectratio", tooltip: "Toggle Fill (Crop) / Fit", pointSize: 16, target: placeholderTarget, action: placeholderSel)
         self.btnSplitH = TileUIFactory.makeIconButton(symbol: "rectangle.split.2x1", tooltip: "Split Left / Right", pointSize: 16, target: placeholderTarget, action: placeholderSel)
         self.btnSplitV = TileUIFactory.makeIconButton(symbol: "rectangle.split.1x2", tooltip: "Split Top / Bottom", pointSize: 16, target: placeholderTarget, action: placeholderSel)
+        self.btnFocus = TileUIFactory.makeIconButton(symbol: "arrow.up.left.and.arrow.down.right", tooltip: "Focus Video (S)", pointSize: 15, target: placeholderTarget, action: placeholderSel)
         self.btnClose = TileUIFactory.makeIconButton(symbol: "xmark", tooltip: "Remove Tile", pointSize: 15, target: placeholderTarget, action: placeholderSel)
 
         self.topBtns = [
@@ -483,7 +614,7 @@ final class VideoTileController: NSObject {
             btnZoomOut, btnResetZoom, btnZoomIn,
             btnResetPan, btnFit,
             btnSplitH, btnSplitV,
-            btnClose
+            btnFocus, btnClose
         ]
 
         var seps: [NSView] = []
@@ -564,6 +695,7 @@ final class VideoTileController: NSObject {
         btnFit.target = self;       btnFit.action = #selector(onFit)
         btnSplitH.target = self;    btnSplitH.action = #selector(onSplitH)
         btnSplitV.target = self;    btnSplitV.action = #selector(onSplitV)
+        btnFocus.target = self;     btnFocus.action = #selector(onFocus)
         btnClose.target = self;     btnClose.action = #selector(onClose)
 
         for btn in topBtns { hoverTopBar.addSubview(btn) }
@@ -579,7 +711,7 @@ final class VideoTileController: NSObject {
         hoverBottomBar.isHidden = true
 
         btnTilePlay.target = self; btnTilePlay.action = #selector(onPlayPause)
-        titleLabel.toolTip = "Drag to swap with another tile • Double-click tile to swap with largest"
+        titleLabel.toolTip = "⌘-drag video (or drag here) to move or swap tiles • Double-click to play/pause"
         timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         hoverBottomBar.addSubview(btnTilePlay)
         hoverBottomBar.addSubview(titleLabel)
@@ -633,6 +765,7 @@ final class VideoTileController: NSObject {
     @objc private func onFit()       { delegate?.tileDidToggleFit(id) }
     @objc private func onSplitH()    { delegate?.tileDidSplit(id, direction: .horizontal) }
     @objc private func onSplitV()    { delegate?.tileDidSplit(id, direction: .vertical) }
+    @objc private func onFocus()     { delegate?.tileDidToggleFocus(id) }
     @objc private func onClose()     { delegate?.tileDidRequestClose(id) }
     @objc private func onPlayPause() { delegate?.tileDidClickPlayPause(id) }
 
@@ -658,11 +791,25 @@ final class VideoTileController: NSObject {
         return CGSize(width: h * aspect, height: h)
     }
 
+    func maxPanOffset(tileW w: CGFloat, tileH h: CGFloat, layerW: CGFloat, layerH: CGFloat) -> (x: CGFloat, y: CGFloat) {
+        let maxX = layerW > w + 0.5 ? (layerW - w) * 0.5 : 0
+        let maxY = layerH > h + 0.5 ? (layerH - h) * 0.5 : 0
+        return (maxX, maxY)
+    }
+
+    func currentMaxPanOffset() -> (x: CGFloat, y: CGFloat) {
+        let w = videoHost.bounds.width
+        let h = videoHost.bounds.height
+        guard w > 0, h > 0 else { return (0, 0) }
+        let base = computeVideoBaseSize(width: w, height: h)
+        let z = min(max(zoom, AppConstants.minZoom), AppConstants.maxZoom)
+        return maxPanOffset(tileW: w, tileH: h, layerW: base.width * z, layerH: base.height * z)
+    }
+
     func clampPan(tileW w: CGFloat, tileH h: CGFloat, layerW: CGFloat, layerH: CGFloat) {
-        let maxPanX = layerW > w ? (layerW - w) * 0.5 : w * 0.45
-        let maxPanY = layerH > h ? (layerH - h) * 0.5 : h * 0.45
-        panX = min(max(panX, -maxPanX), maxPanX)
-        panY = min(max(panY, -maxPanY), maxPanY)
+        let maxP = maxPanOffset(tileW: w, tileH: h, layerW: layerW, layerH: layerH)
+        panX = min(max(panX, -maxP.x), maxP.x)
+        panY = min(max(panY, -maxP.y), maxP.y)
     }
 
     func updateVideoFrame(width optW: CGFloat? = nil, height optH: CGFloat? = nil) {
@@ -1040,6 +1187,17 @@ final class VideoTileController: NSObject {
             ? NSColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1.0)
             : NSColor(white: 1.0, alpha: 0.72)
 
+        let isFocused = (delegate?.focusedTileId == id)
+        let focusPt = max(12, iconPt - 1)
+        btnFocus.image = TileUIFactory.makeSymbolImage(
+            isFocused ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            pointSize: focusPt
+        )
+        btnFocus.contentTintColor = isFocused
+            ? NSColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1.0)
+            : NSColor(white: 1.0, alpha: 0.88)
+        btnFocus.toolTip = isFocused ? "Exit Focus (S)" : "Focus Video (S)"
+
         let isPlayingThis = (delegate?.globalPlaying ?? true) && !individuallyPaused
         btnTilePlay.image = TileUIFactory.makeSymbolImage(isPlayingThis ? "pause.fill" : "play.fill", pointSize: 13, weight: .semibold)
     }
@@ -1048,6 +1206,7 @@ final class VideoTileController: NSObject {
         guard iconPt != currentHoverIconPt else { return }
         currentHoverIconPt = iconPt
         let closePt = max(12, iconPt - 1)
+        let isFocused = (delegate?.focusedTileId == id)
         btnPick.image = TileUIFactory.makeSymbolImage(VideoTileController.replaceVideoSymbol, pointSize: iconPt)
         btnMute.image = TileUIFactory.makeSymbolImage(muted ? "speaker.slash.fill" : "speaker.wave.2.fill", pointSize: iconPt)
         btnSolo.image = TileUIFactory.makeSymbolImage("headphones", pointSize: iconPt)
@@ -1058,6 +1217,10 @@ final class VideoTileController: NSObject {
         btnFit.image = TileUIFactory.makeSymbolImage(effectiveFitMode == .fit ? "aspectratio" : "rectangle.arrowtriangle.2.outward", pointSize: iconPt)
         btnSplitH.image = TileUIFactory.makeSymbolImage("rectangle.split.2x1", pointSize: iconPt)
         btnSplitV.image = TileUIFactory.makeSymbolImage("rectangle.split.1x2", pointSize: iconPt)
+        btnFocus.image = TileUIFactory.makeSymbolImage(
+            isFocused ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            pointSize: closePt
+        )
         btnClose.image = TileUIFactory.makeSymbolImage("xmark", pointSize: closePt)
     }
 
@@ -1146,9 +1309,9 @@ final class VideoTileController: NSObject {
         let sepStride: CGFloat
         let sepH: CGFloat
 
-        if bW < 148 {
+        if bW < 116 {
             groups = [
-                [btnMute],
+                [btnPick, btnMute],
                 [btnClose]
             ]
             btnSz = 24
@@ -1156,49 +1319,60 @@ final class VideoTileController: NSObject {
             btnGap = 1
             sepStride = 6
             sepH = 16
-        } else if bW < 212 {
+        } else if bW < 172 {
             groups = [
-                [btnMute],
+                [btnPick, btnMute],
+                [btnFocus, btnClose]
+            ]
+            btnSz = 24
+            iconPt = 12
+            btnGap = 1
+            sepStride = 6
+            sepH = 16
+        } else if bW < 258 {
+            groups = [
+                [btnPick, btnMute],
                 [btnResetZoom],
-                [btnClose]
+                [btnFocus, btnClose]
             ]
             btnSz = 24
             iconPt = 12
             btnGap = 1
             sepStride = 6
             sepH = 16
-        } else if bW < 268 {
+        } else if bW < 328 {
             groups = [
-                [btnMute],
+                [btnPick, btnMute],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
-                [btnResetPan],
-                [btnSplitH, btnClose]
+                [btnFit],
+                [btnSplitH],
+                [btnFocus, btnClose]
             ]
             btnSz = 24
             iconPt = 12
             btnGap = 1
             sepStride = 6
             sepH = 16
-        } else if bW < 358 {
-            groups = [
-                [btnMute],
-                [btnZoomOut, btnResetZoom, btnZoomIn],
-                [btnResetPan, btnFit],
-                [btnSplitH, btnSplitV],
-                [btnClose]
-            ]
-            btnSz = 26
-            iconPt = 14
-            btnGap = 1
-            sepStride = 7
-            sepH = 18
-        } else if bW < 416 {
+        } else if bW < 384 {
             groups = [
                 [btnPick, btnMute, btnSolo],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
                 [btnResetPan, btnFit],
                 [btnSplitH, btnSplitV],
-                [btnClose]
+                [btnFocus, btnClose]
+            ]
+            btnSz = 24
+            iconPt = 13
+            btnGap = 1
+            sepStride = 6
+            sepH = 18
+        } else if bW < 444 {
+            groups = [
+                [btnPick, btnMute, btnSolo],
+                [btnZoomOut, btnResetZoom, btnZoomIn],
+                [btnResetPan, btnFit],
+                [btnSplitH, btnSplitV],
+                [btnFocus, btnClose]
             ]
             btnSz = 28
             iconPt = 14
@@ -1211,7 +1385,7 @@ final class VideoTileController: NSObject {
                 [btnZoomOut, btnResetZoom, btnZoomIn],
                 [btnResetPan, btnFit],
                 [btnSplitH, btnSplitV],
-                [btnClose]
+                [btnFocus, btnClose]
             ]
             btnSz = 32
             iconPt = 16

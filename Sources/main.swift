@@ -5,9 +5,14 @@ import Foundation
 private func runApp() -> Never {
     let args = Array(CommandLine.arguments.dropFirst())
     let app = NSApplication.shared
-    let controller = MosaicWorkspaceController()
 
     if args.contains("--smoke-test") {
+        let appDelegate = MosaicAppDelegate(isSmokeTest: true)
+        let controller = MosaicWorkspaceController(
+            appDelegate: appDelegate,
+            layoutOrderModel: appDelegate.layoutOrderModel,
+            isSmokeTest: true
+        )
         var snapshotDir: String?
         var videoPaths: [String] = []
         var i = 0
@@ -25,19 +30,21 @@ private func runApp() -> Never {
                 i += 1
             }
         }
-        let code = controller.runSmokeTest(videoPaths: videoPaths, snapshotDir: snapshotDir)
+        let code = controller.runSmokeTest(appDelegate: appDelegate, videoPaths: videoPaths, snapshotDir: snapshotDir)
         exit(code)
     }
+
+    let appDelegate = MosaicAppDelegate(isSmokeTest: false)
 
     // Collect any media file paths passed directly on launch (skip Finder -psn_* flags)
     for arg in args where !arg.hasPrefix("-") {
         if FileManager.default.fileExists(atPath: arg) {
-            controller.pendingStartupPaths.append(arg)
+            appDelegate.pendingStartupPaths.append(arg)
         }
     }
 
-    app.delegate = controller
-    withExtendedLifetime(controller) {
+    app.delegate = appDelegate
+    withExtendedLifetime(appDelegate) {
         app.run()
     }
     exit(0)

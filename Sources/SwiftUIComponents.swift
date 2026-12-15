@@ -1,6 +1,67 @@
 import AppKit
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Shared Observable Layout Order Model
+
+@MainActor
+@Observable
+final class LayoutOrderModel {
+    var orderedPresets: [LayoutPreset]
+    var draggedPreset: LayoutPreset? = nil
+    var persistToDisk: Bool
+    var onOrderChanged: (() -> Void)?
+
+    init(initialOrder: [LayoutPreset]? = nil, persistToDisk: Bool = true) {
+        self.persistToDisk = persistToDisk
+        self.orderedPresets = initialOrder ?? (persistToDisk ? LayoutOrderStore.load() : LayoutPreset.defaultOrder)
+    }
+
+    var topBarPresets: [LayoutPreset] {
+        Array(orderedPresets.prefix(LayoutPreset.topBarCount))
+    }
+
+    var menuPresets: [LayoutPreset] {
+        Array(orderedPresets.dropFirst(LayoutPreset.topBarCount))
+    }
+
+    func move(from sourceIndex: Int, to destinationIndex: Int) {
+        guard sourceIndex != destinationIndex,
+              orderedPresets.indices.contains(sourceIndex),
+              orderedPresets.indices.contains(destinationIndex) else { return }
+        let moved = orderedPresets.remove(at: sourceIndex)
+        orderedPresets.insert(moved, at: destinationIndex)
+        commitChange()
+    }
+
+    func move(preset: LayoutPreset, to targetPreset: LayoutPreset) {
+        guard let fromIdx = orderedPresets.firstIndex(of: preset),
+              let toIdx = orderedPresets.firstIndex(of: targetPreset),
+              fromIdx != toIdx else { return }
+        move(from: fromIdx, to: toIdx)
+    }
+
+    func step(index: Int, delta: Int) {
+        let target = index + delta
+        guard orderedPresets.indices.contains(index),
+              orderedPresets.indices.contains(target) else { return }
+        orderedPresets.swapAt(index, target)
+        commitChange()
+    }
+
+    func resetToDefault() {
+        orderedPresets = LayoutPreset.defaultOrder
+        commitChange()
+    }
+
+    private func commitChange() {
+        if persistToDisk {
+            LayoutOrderStore.save(orderedPresets)
+        }
+        onOrderChanged?()
+    }
+}
 
 // MARK: - Observable HUD State
 
@@ -10,13 +71,28 @@ final class ToolbarHUDState {
     var isPlaying: Bool = true
     var anyUnmuted: Bool = false
     var hasLoadedVideos: Bool = false
-    var activePreset: LayoutPreset? = .threeCol
+    var activePreset: LayoutPreset? = LayoutPreset.defaultPreset
+    var orderedPresets: [LayoutPreset] = LayoutPreset.defaultOrder
+    var isLayoutsMenuOpen: Bool = false
     var globalFitMode: FitMode = .fill
     var hasGap: Bool = false
     var hasPool: Bool = false
     var isFullScreen: Bool = false
     var isFloatingGrid: Bool = false
     var hoveredItemId: String? = nil
+
+    var topBarPresets: [LayoutPreset] {
+        Array(orderedPresets.prefix(LayoutPreset.topBarCount))
+    }
+
+    var menuPresets: [LayoutPreset] {
+        Array(orderedPresets.dropFirst(LayoutPreset.topBarCount))
+    }
+
+    var activeExtraPreset: LayoutPreset? {
+        guard let activePreset, menuPresets.contains(activePreset) else { return nil }
+        return activePreset
+    }
 }
 
 @MainActor
@@ -33,6 +109,7 @@ struct FloatingToolbarActions {
     var onRestart: () -> Void
     var onMuteAll: () -> Void
     var onSelectPreset: (LayoutPreset) -> Void
+    var onToggleLayoutsMenu: () -> Void
     var onToggleFit: () -> Void
     var onToggleGap: () -> Void
     var onShuffle: () -> Void
@@ -178,7 +255,7 @@ struct FloatingToolbarView: View {
             toolbarDivider
 
             HStack(spacing: 5) {
-                ForEach(LayoutPreset.allCases) { preset in
+                ForEach(hud.topBarPresets) { preset in
                     PresetPillButton(
                         id: "preset:\(preset.rawValue)",
                         preset: preset,
@@ -189,6 +266,10 @@ struct FloatingToolbarView: View {
                         actions.onSelectPreset(preset)
                     }
                 }
+                DynamicLayoutsMenuButton(
+                    hud: hud,
+                    action: actions.onToggleLayoutsMenu
+                )
             }
 
             toolbarDivider
@@ -328,64 +409,72 @@ private struct ToolbarIconButton: View {
     }
 }
 
+private struct DynamicLayoutsMenuButton: View {
+    let hud: ToolbarHUDState
+    let action: () -> Void
+
+    private var isHovering: Bool { hud.hoveredItemId == "layouts-more" }
+
+    var body: some View {
+        let activeExtra = hud.activeExtraPreset
+        let isBlue = (activeExtra != nil)
+        let bgColor: Color = isBlue
+            ? Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: isHovering ? 0.50 : 0.40)
+            : Color.white.opacity(hud.isLayoutsMenuOpen ? 0.18 : (isHovering ? 0.14 : 0.07))
+        let borderColor: Color = isBlue
+            ? Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255, opacity: 0.78)
+            : (hud.isLayoutsMenuOpen ? Color.white.opacity(0.24) : Color.clear)
+
+        Button(action: action) {
+            Group {
+                if let extra = activeExtra {
+                    HStack(spacing: 4) {
+                        MiniLayoutIconView(
+                            preset: extra,
+                            isActive: true,
+                            isHovering: isHovering,
+                            iconW: 24,
+                            iconH: 16
+                        )
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(height: 32)
+                } else {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                        .frame(width: 32, height: 32)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(bgColor)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hud.hoveredItemId = "layouts-more" }
+            else if hud.hoveredItemId == "layouts-more" { hud.hoveredItemId = nil }
+        }
+        .help(activeExtra != nil ? "More Layouts (\(activeExtra!.menuTitle))" : "More Layouts")
+    }
+}
+
 private struct MiniLayoutIconView: View {
     let preset: LayoutPreset
     let isActive: Bool
     let isHovering: Bool
-
-    /// Normalized tile rectangles (x, y, w, h) in 0...1 coordinates matching `BSPTree.buildPresetTree`.
-    private var normalizedRects: [(CGFloat, CGFloat, CGFloat, CGFloat)] {
-        switch preset {
-        case .onePlusTwo:
-            return [
-                (0, 0, 0.5, 1),
-                (0.5, 0, 0.25, 1),
-                (0.75, 0, 0.25, 1)
-            ]
-        case .onePlusFour:
-            return [
-                (0, 0, 0.5, 1),
-                (0.5, 0, 0.25, 0.5),
-                (0.75, 0, 0.25, 0.5),
-                (0.5, 0.5, 0.25, 0.5),
-                (0.75, 0.5, 0.25, 0.5)
-            ]
-        case .threeCol:
-            return [
-                (0, 0, 1.0 / 3.0, 1),
-                (1.0 / 3.0, 0, 1.0 / 3.0, 1),
-                (2.0 / 3.0, 0, 1.0 / 3.0, 1)
-            ]
-        case .fourCol:
-            return [
-                (0, 0, 0.25, 1),
-                (0.25, 0, 0.25, 1),
-                (0.5, 0, 0.25, 1),
-                (0.75, 0, 0.25, 1)
-            ]
-        case .twoByTwo:
-            return [
-                (0, 0, 0.5, 0.5),
-                (0.5, 0, 0.5, 0.5),
-                (0, 0.5, 0.5, 0.5),
-                (0.5, 0.5, 0.5, 0.5)
-            ]
-        case .threeByTwo:
-            return [
-                (0, 0, 1.0 / 3.0, 0.5), (1.0 / 3.0, 0, 1.0 / 3.0, 0.5), (2.0 / 3.0, 0, 1.0 / 3.0, 0.5),
-                (0, 0.5, 1.0 / 3.0, 0.5), (1.0 / 3.0, 0.5, 1.0 / 3.0, 0.5), (2.0 / 3.0, 0.5, 1.0 / 3.0, 0.5)
-            ]
-        case .fourByTwo:
-            return [
-                (0, 0, 0.25, 0.5), (0.25, 0, 0.25, 0.5), (0.5, 0, 0.25, 0.5), (0.75, 0, 0.25, 0.5),
-                (0, 0.5, 0.25, 0.5), (0.25, 0.5, 0.25, 0.5), (0.5, 0.5, 0.25, 0.5), (0.75, 0.5, 0.25, 0.5)
-            ]
-        }
-    }
+    var iconW: CGFloat = 26
+    var iconH: CGFloat = 18
 
     var body: some View {
-        let iconW: CGFloat = 26
-        let iconH: CGFloat = 18
         let pad: CGFloat = 1
         let gap: CGFloat = 2
         let innerW = iconW - pad * 2
@@ -395,7 +484,7 @@ private struct MiniLayoutIconView: View {
         let strokeOpacity: Double = isActive ? 0.98 : (isHovering ? 0.96 : 0.84)
 
         ZStack(alignment: .topLeading) {
-            ForEach(Array(normalizedRects.enumerated()), id: \.offset) { _, r in
+            ForEach(Array(preset.normalizedRects.enumerated()), id: \.offset) { _, r in
                 let lg: CGFloat = r.0 > 0.001 ? gap * 0.5 : 0
                 let rg: CGFloat = (r.0 + r.2) < 0.995 ? gap * 0.5 : 0
                 let tg: CGFloat = r.1 > 0.001 ? gap * 0.5 : 0
@@ -458,6 +547,324 @@ private struct PresetPillButton: View {
             else if hud.hoveredItemId == id { hud.hoveredItemId = nil }
         }
         .help(tooltip)
+    }
+}
+
+// MARK: - Floating Layouts Dropdown (SwiftUI)
+
+struct LayoutsDropdownView: View {
+    let hud: ToolbarHUDState
+    let onSelectPreset: (LayoutPreset) -> Void
+    let onOpenCustomize: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(hud.menuPresets) { preset in
+                dropdownRow(preset: preset)
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+
+            customizeRow
+        }
+        .padding(6)
+        .frame(width: 248)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black.opacity(0.48))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .fixedSize()
+        .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private func dropdownRow(preset: LayoutPreset) -> some View {
+        let rowId = "dd:\(preset.rawValue)"
+        let isActive = (hud.activePreset == preset)
+        let isHover = (hud.hoveredItemId == rowId)
+        let bgFill: Color = isActive
+            ? Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: 0.32)
+            : Color.white.opacity(isHover ? 0.11 : 0.0)
+        Button {
+            onSelectPreset(preset)
+        } label: {
+            HStack(spacing: 10) {
+                MiniLayoutIconView(
+                    preset: preset,
+                    isActive: isActive,
+                    isHovering: isHover,
+                    iconW: 24,
+                    iconH: 16
+                )
+                Text(preset.menuTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("\(preset.tileCount)")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.45))
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255))
+                    .opacity(isActive ? 1 : 0)
+                    .frame(width: 12)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(bgFill)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { h in
+            if h { hud.hoveredItemId = rowId }
+            else if hud.hoveredItemId == rowId { hud.hoveredItemId = nil }
+        }
+    }
+
+    private var customizeRow: some View {
+        let rowId = "dd:customize"
+        let isHover = (hud.hoveredItemId == rowId)
+        return Button(action: onOpenCustomize) {
+            HStack(spacing: 10) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 24)
+                Text("Customize Layouts…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(isHover ? 0.12 : 0.0))
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { h in
+            if h { hud.hoveredItemId = rowId }
+            else if hud.hoveredItemId == rowId { hud.hoveredItemId = nil }
+        }
+    }
+}
+
+// MARK: - Customize Layouts Window View (SwiftUI)
+
+private struct LayoutReorderDropDelegate: DropDelegate {
+    let targetPreset: LayoutPreset
+    let model: LayoutOrderModel
+
+    func dropEntered(info: DropInfo) {
+        MainActor.assumeIsolated {
+            guard let source = model.draggedPreset, source != targetPreset else { return }
+            withAnimation(.easeInOut(duration: 0.14)) {
+                model.move(preset: source, to: targetPreset)
+            }
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        MainActor.assumeIsolated {
+            model.draggedPreset = nil
+        }
+        return true
+    }
+}
+
+struct CustomizeLayoutsView: View {
+    let model: LayoutOrderModel
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(alignment: .center, spacing: 12) {
+                Text("Drag any layout to reorder the Top Bar & Layout menu")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.68))
+                Spacer(minLength: 8)
+                Button {
+                    model.resetToDefault()
+                } label: {
+                    Text("Reset to Default")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.white.opacity(0.10))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+
+            // Two-Column Reorder Area: Top Bar (6) | Layouts Menu (8)
+            HStack(alignment: .top, spacing: 14) {
+                columnView(
+                    title: "Top Bar (\(LayoutPreset.topBarCount))",
+                    titleColor: Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255),
+                    range: 0..<LayoutPreset.topBarCount,
+                    isTopColumn: true
+                )
+                columnView(
+                    title: "Layouts Menu (\(LayoutPreset.allCases.count - LayoutPreset.topBarCount))",
+                    titleColor: .white.opacity(0.82),
+                    range: LayoutPreset.topBarCount..<model.orderedPresets.count,
+                    isTopColumn: false
+                )
+            }
+            .padding(14)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+
+            // Footer
+            HStack {
+                Spacer()
+                Button(action: onDone) {
+                    Text("Done")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: 0.95))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.18))
+        }
+        .frame(width: 540)
+        .background(.ultraThinMaterial)
+        .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private func columnView(title: String, titleColor: Color, range: Range<Int>, isTopColumn: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(titleColor)
+                .padding(.horizontal, 4)
+
+            VStack(spacing: 4) {
+                ForEach(Array(range), id: \.self) { idx in
+                    if idx < model.orderedPresets.count {
+                        let preset = model.orderedPresets[idx]
+                        reorderRow(preset: preset, index: idx, isTopColumn: isTopColumn)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func reorderRow(preset: LayoutPreset, index: Int, isTopColumn: Bool) -> some View {
+        let isDragging = (model.draggedPreset == preset)
+        let bgFill = Color.white.opacity(isDragging ? 0.14 : 0.06)
+        let borderColor = isDragging
+            ? Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255, opacity: 0.75)
+            : Color.white.opacity(0.10)
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.38))
+                .frame(width: 14)
+            MiniLayoutIconView(
+                preset: preset,
+                isActive: isTopColumn,
+                isHovering: false,
+                iconW: 22,
+                iconH: 15
+            )
+            Text(preset.menuTitle)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            HStack(spacing: 2) {
+                Button {
+                    model.step(index: index, delta: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(index > 0 ? 0.72 : 0.22))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0)
+
+                Button {
+                    model.step(index: index, delta: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(index < model.orderedPresets.count - 1 ? 0.72 : 0.22))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .disabled(index >= model.orderedPresets.count - 1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(bgFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+        .opacity(isDragging ? 0.65 : 1.0)
+        .onDrag {
+            model.draggedPreset = preset
+            return NSItemProvider(object: preset.rawValue as NSString)
+        }
+        .onDrop(
+            of: [.plainText],
+            delegate: LayoutReorderDropDelegate(
+                targetPreset: preset,
+                model: model
+            )
+        )
     }
 }
 
