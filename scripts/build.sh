@@ -2,9 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.3}"
-if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.3." >&2
+APP_VERSION="${1:-13.4}"
+VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
+if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.4." >&2
   exit 1
 fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
@@ -207,7 +208,7 @@ echo "5/5 Signing Sparkle.framework and MosaicPlay.app inside-out (ad-hoc, arm64
 # Only archive previous unedited MosaicPlay.app and replace it after the new build compiles and verifies cleanly
 if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
   CURRENT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "")"
-  if [[ "$CURRENT_VER" =~ ^[0-9]+(\.[0-9]+)*$ && "$CURRENT_VER" != "$APP_VERSION" ]]; then
+  if [[ "$CURRENT_VER" =~ $VERSION_PATTERN && "$CURRENT_VER" != "$APP_VERSION" ]]; then
     ARCHIVE_PATH="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app"
     mkdir -p "$VERSIONS_DIR"
     if [[ ! -d "$ARCHIVE_PATH" ]]; then
@@ -217,6 +218,16 @@ if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
   fi
 fi
 
-rm -rf "$APP_PATH"
-mv "$STAGE_APP" "$APP_PATH"
+BACKUP_APP=""
+if [[ -e "$APP_PATH" ]]; then
+  BACKUP_APP="$BUILD_DIR/MosaicPlay.prev.app"
+  mv "$APP_PATH" "$BACKUP_APP"
+fi
+if ! mv "$STAGE_APP" "$APP_PATH"; then
+  if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" ]]; then
+    mv "$BACKUP_APP" "$APP_PATH" || true
+  fi
+  echo "ERROR: Failed to move built app into $APP_PATH" >&2
+  exit 1
+fi
 echo "Done! Built: $APP_PATH (Version ${APP_VERSION}, Native Swift + SwiftUI + Sparkle 2, Apple Silicon arm64-only)"

@@ -197,6 +197,11 @@ final class MosaicWorkspaceController: NSObject,
     var cleanedUp: Bool = false
     var isSmokeTest: Bool = false
 
+    // Background import & shuffle lifecycle guards
+    private var importEpoch: UInt64 = 0
+    private var tileLoadEpochs: [String: UInt64] = [:]
+    private var activeImportTasks: [UUID: Task<Void, Never>] = [:]
+
     init(
         appDelegate: MosaicAppDelegate? = nil,
         layoutOrderModel: LayoutOrderModel? = nil,
@@ -224,7 +229,7 @@ final class MosaicWorkspaceController: NSObject,
                 initialRect = NSRect(x: vf.minX.rounded(), y: vf.minY.rounded(), width: vf.width.rounded(), height: vf.height.rounded())
             } else {
                 // Match the custom size the user chose for the main window
-                let w = min(max(800, sf.width), vf.width)
+                let w = min(max(860, sf.width), vf.width)
                 let h = min(max(420, sf.height), vf.height)
                 let x = min(max(sf.origin.x + 28, vf.minX), vf.maxX - w)
                 let y = min(max(sf.origin.y - 28, vf.minY), vf.maxY - h)
@@ -248,7 +253,7 @@ final class MosaicWorkspaceController: NSObject,
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = false
         win.backgroundColor = .black
-        win.minSize = NSSize(width: 800, height: 420)
+        win.minSize = NSSize(width: 860, height: 420)
         win.collectionBehavior = [.fullScreenPrimary]
         win.acceptsMouseMovedEvents = true
         win.appearance = NSAppearance(named: .vibrantDark)
@@ -766,7 +771,7 @@ final class MosaicWorkspaceController: NSObject,
 
         win.level = .normal
         win.collectionBehavior = [.fullScreenPrimary]
-        win.minSize = NSSize(width: 800, height: 420)
+        win.minSize = NSSize(width: 860, height: 420)
 
         win.standardWindowButton(.closeButton)?.isHidden = false
         win.standardWindowButton(.miniaturizeButton)?.isHidden = false
@@ -924,8 +929,10 @@ final class MosaicWorkspaceController: NSObject,
             _ = createTile(id)
         }
         for (id, tile) in tilesById where !newLeaves.contains(id) {
+            bumpTileLoadEpoch(id)
             tile.destroy()
             tilesById.removeValue(forKey: id)
+            tileLoadEpochs.removeValue(forKey: id)
             clearInteractionRefs(forTileId: id)
         }
 
@@ -981,6 +988,7 @@ final class MosaicWorkspaceController: NSObject,
             exitFocusMode(announce: false)
         }
         guard let root = rootNode, let tile = tilesById[tileId] else { return }
+        bumpTileLoadEpoch(tileId)
         let leaves = BSPTree.collectLeaves(root)
         if leaves.count <= 1 {
             tile.unloadVideo()
@@ -997,6 +1005,7 @@ final class MosaicWorkspaceController: NSObject,
 
         tile.destroy()
         tilesById.removeValue(forKey: tileId)
+        tileLoadEpochs.removeValue(forKey: tileId)
         clearInteractionRefs(forTileId: tileId)
 
         syncDividersWithTree()
@@ -1007,6 +1016,8 @@ final class MosaicWorkspaceController: NSObject,
 
     func swapTiles(_ idA: String, _ idB: String) {
         guard idA != idB, tilesById[idA] != nil, tilesById[idB] != nil else { return }
+        bumpTileLoadEpoch(idA)
+        bumpTileLoadEpoch(idB)
         let targetHadVideo = (tilesById[idB]?.filePath != nil)
         BSPTree.swapLeafIds(in: rootNode, idA: idA, idB: idB)
         layoutAll()
@@ -1265,11 +1276,28 @@ final class MosaicWorkspaceController: NSObject,
         showToast(hudPinned ? "Toolbar Pinned Visible" : "Toolbar Auto-Hide Enabled")
     }
 
+    private func bumpTileLoadEpoch(_ tileId: String) {
+        tileLoadEpochs[tileId, default: 0] &+= 1
+    }
+
+    private func cancelPendingImports(bumpEpoch: Bool) {
+        if bumpEpoch {
+            importEpoch &+= 1
+        }
+        let tasks = activeImportTasks.values
+        activeImportTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
     func clearAllVideos() {
+        cancelPendingImports(bumpEpoch: true)
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
-        for t in tilesById.values {
+        for (id, t) in tilesById {
+            bumpTileLoadEpoch(id)
             t.unloadVideo()
             t.updateControlsUI()
         }
@@ -1295,12 +1323,49 @@ final class MosaicWorkspaceController: NSObject,
             exitFocusMode(announce: false)
         }
         let hasFFmpeg = FFmpegTranscoder.locateFFmpeg() != nil
+        if videoPool.count > 40 && !isSmokeTest {
+            let snapshotPool = videoPool
+            let capturedEpoch = importEpoch
+            let taskId = UUID()
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
+                let playablePool = snapshotPool.filter { path in
+                    guard !Task.isCancelled else { return false }
+                    return FileManager.default.fileExists(atPath: path) &&
+                        (!MediaFiles.requiresFFmpeg(path) || hasFFmpeg || FFmpegTranscoder.cachedPlayableURL(for: path) != nil)
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.activeImportTasks.removeValue(forKey: taskId)
+                    guard !self.cleanedUp,
+                          !Task.isCancelled,
+                          self.importEpoch == capturedEpoch else {
+                        return
+                    }
+                    self.applyShuffledPlayablePool(playablePool, hasFFmpeg: hasFFmpeg)
+                }
+            }
+            activeImportTasks[taskId] = task
+            return
+        }
         let playablePool = videoPool.filter { path in
             FileManager.default.fileExists(atPath: path) &&
             (!MediaFiles.requiresFFmpeg(path) || hasFFmpeg || FFmpegTranscoder.cachedPlayableURL(for: path) != nil)
         }
+        applyShuffledPlayablePool(playablePool, hasFFmpeg: hasFFmpeg)
+    }
+
+    private func applyShuffledPlayablePool(_ playablePool: [String], hasFFmpeg: Bool) {
+        if focusedTileId != nil {
+            exitFocusMode(announce: false)
+        }
         guard !playablePool.isEmpty else {
-            showToast("Install optional FFmpeg to shuffle these videos", duration: 3.0)
+            let needsFFmpeg = !hasFFmpeg && videoPool.contains { MediaFiles.requiresFFmpeg($0) }
+            showToast(
+                needsFFmpeg
+                    ? "Install optional FFmpeg to shuffle these videos"
+                    : "No available videos found in shuffle pool",
+                duration: 3.0
+            )
             return
         }
         let existingLoaded = loadedTiles
@@ -1310,7 +1375,9 @@ final class MosaicWorkspaceController: NSObject,
         let shuffled = playablePool.shuffled()
         let count = min(leaves.count, shuffled.count)
         for i in 0..<count {
-            if let tile = tilesById[leaves[i]] {
+            let lid = leaves[i]
+            if let tile = tilesById[lid] {
+                bumpTileLoadEpoch(lid)
                 tile.loadVideo(path: shuffled[i], muted: allExistingMuted ? true : (i > 0))
             }
         }
@@ -1323,6 +1390,9 @@ final class MosaicWorkspaceController: NSObject,
     // MARK: - Smart Multi-Video Loading & File Picker
 
     func distributeVideosFromUI(_ rawPaths: [String], targetTileId: String?) {
+        if let tid = targetTileId {
+            bumpTileLoadEpoch(tid)
+        }
         let hasDirectory = rawPaths.contains { path in
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
@@ -1331,14 +1401,30 @@ final class MosaicWorkspaceController: NSObject,
             distributeVideos(rawPaths, targetTileId: targetTileId)
             return
         }
+        let capturedEpoch = importEpoch
+        let capturedTargetEpoch = targetTileId.map { tileLoadEpochs[$0] ?? 0 }
+        let taskId = UUID()
         showToast("Scanning folder…", duration: 1.5)
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let expanded = MediaFiles.expandVideoPaths(rawPaths)
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            let expanded = MediaFiles.expandVideoPaths(rawPaths, shouldCancel: { Task.isCancelled })
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                self.activeImportTasks.removeValue(forKey: taskId)
+                guard !self.cleanedUp,
+                      !Task.isCancelled,
+                      self.importEpoch == capturedEpoch else {
+                    return
+                }
+                if let tid = targetTileId {
+                    guard self.tilesById[tid] != nil,
+                          self.tileLoadEpochs[tid] == capturedTargetEpoch else {
+                        return
+                    }
+                }
                 self.applyExpandedVideos(expanded, targetTileId: targetTileId)
             }
         }
+        activeImportTasks[taskId] = task
     }
 
     func distributeVideos(_ rawPaths: [String], targetTileId: String?) {
@@ -1354,31 +1440,59 @@ final class MosaicWorkspaceController: NSObject,
 
         // Check if any selected files need optional external FFmpeg
         let ffmpegNeeded = allPaths.filter { MediaFiles.requiresFFmpeg($0) && FFmpegTranscoder.cachedPlayableURL(for: $0) == nil }
-        var paths = allPaths
 
         if !ffmpegNeeded.isEmpty && FFmpegTranscoder.locateFFmpeg() == nil {
             let exts = Array(Set(ffmpegNeeded.map { ".\(($0 as NSString).pathExtension.lowercased())" })).sorted().joined(separator: ", ")
             if !isSmokeTest {
-                modalOpen = true
-                setCursorHidden(false)
-                let newlyConfigured = FFmpegDialog.show(missingFormatHint: exts, appIcon: appDelegate?.loadBundleAppIcon())
-                modalOpen = false
-                lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
-                if newlyConfigured {
-                    showToast("FFmpeg configured — loading videos…")
-                } else {
-                    paths = allPaths.filter { !MediaFiles.requiresFFmpeg($0) || FFmpegTranscoder.cachedPlayableURL(for: $0) != nil }
-                    if paths.isEmpty {
-                        showToast("Install optional FFmpeg to play \(exts)", duration: 3.0)
+                let capturedEpoch = importEpoch
+                let capturedTargetEpoch = targetTileId.map { tileLoadEpochs[$0] ?? 0 }
+                let taskId = UUID()
+                let icon = appDelegate?.loadBundleAppIcon()
+                let task = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.activeImportTasks.removeValue(forKey: taskId) }
+                    self.modalOpen = true
+                    self.setCursorHidden(false)
+                    let newlyConfigured = await FFmpegDialog.showAsync(missingFormatHint: exts, appIcon: icon)
+                    self.modalOpen = false
+                    self.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+                    guard !self.cleanedUp,
+                          !Task.isCancelled,
+                          self.importEpoch == capturedEpoch else {
                         return
                     }
+                    if let tid = targetTileId {
+                        guard self.tilesById[tid] != nil,
+                              self.tileLoadEpochs[tid] == capturedTargetEpoch else {
+                            return
+                        }
+                    }
+                    var resolvedPaths = allPaths
+                    if newlyConfigured {
+                        self.showToast("FFmpeg configured — loading videos…")
+                    } else {
+                        resolvedPaths = allPaths.filter { !MediaFiles.requiresFFmpeg($0) || FFmpegTranscoder.cachedPlayableURL(for: $0) != nil }
+                        if resolvedPaths.isEmpty {
+                            self.showToast("Install optional FFmpeg to play \(exts)", duration: 3.0)
+                            return
+                        }
+                    }
+                    self.commitExpandedVideos(resolvedPaths, targetTileId: targetTileId)
                 }
+                activeImportTasks[taskId] = task
+                return
             } else {
-                paths = allPaths.filter { !MediaFiles.requiresFFmpeg($0) || FFmpegTranscoder.cachedPlayableURL(for: $0) != nil }
-                if paths.isEmpty { return }
+                let filtered = allPaths.filter { !MediaFiles.requiresFFmpeg($0) || FFmpegTranscoder.cachedPlayableURL(for: $0) != nil }
+                if filtered.isEmpty { return }
+                commitExpandedVideos(filtered, targetTileId: targetTileId)
+                return
             }
         }
 
+        commitExpandedVideos(allPaths, targetTileId: targetTileId)
+    }
+
+    private func commitExpandedVideos(_ paths: [String], targetTileId: String?) {
         // Leave Focus mode when distributing multiple clips or targeting a different tile
         if let fid = focusedTileId, (paths.count > 1 || (targetTileId != nil && targetTileId != fid)) {
             exitFocusMode(announce: false)
@@ -1392,6 +1506,7 @@ final class MosaicWorkspaceController: NSObject,
 
         if paths.count == 1, let tid = targetTileId, let tile = tilesById[tid] {
             let keepMuted = tile.filePath != nil ? tile.muted : allExistingMuted
+            bumpTileLoadEpoch(tid)
             tile.loadVideo(path: paths[0], muted: keepMuted)
             globalPlaying = true
             updateAllPlayback()
@@ -1445,17 +1560,24 @@ final class MosaicWorkspaceController: NSObject,
             needed -= 1
         }
 
-        if slots.count < min(paths.count, AppConstants.maxTiles) {
-            for id in BSPTree.collectLeaves(rootNode) where !used.contains(id) && slots.count < paths.count {
-                slots.append(id)
-                used.insert(id)
+        // Never silently overwrite already-occupied tiles when the grid cannot split further (e.g. small Floating Grid or max 16 tiles)
+        if slots.isEmpty {
+            updateToolbarHUD()
+            let suffix = paths.count == 1 ? "video" : "videos"
+            if totalTileCount >= AppConstants.maxTiles {
+                showToast("Grid is full (\(AppConstants.maxTiles) tiles) — added \(paths.count) \(suffix) to shuffle pool (\(videoPool.count) total)", duration: 3.0)
+            } else {
+                showToast("Grid is full at this size — added \(paths.count) \(suffix) to shuffle pool (\(videoPool.count) total)", duration: 3.0)
             }
+            return
         }
 
         let loadCount = min(paths.count, slots.count)
         for i in 0..<loadCount {
-            guard let tile = tilesById[slots[i]] else { continue }
+            let sid = slots[i]
+            guard let tile = tilesById[sid] else { continue }
             let shouldMute = allExistingMuted ? true : ((paths.count > 1) ? (hadAnyUnmuted || i > 0) : false)
+            bumpTileLoadEpoch(sid)
             tile.loadVideo(path: paths[i], muted: shouldMute)
         }
 
@@ -1613,7 +1735,36 @@ final class MosaicWorkspaceController: NSObject,
             snapLabel = vSnap.label
         }
 
-        drag.node.ratio = min(max(rawRatio, AppConstants.minRatio), AppConstants.maxRatio)
+        let isHoriz = drag.node.direction == .horizontal
+        let availSpan = max(1, (isHoriz ? pr.w : pr.h) - gapPx)
+        let minFirst = BSPTree.minRequiredSpan(
+            node: drag.node.first,
+            direction: drag.node.direction,
+            gapPx: gapPx,
+            minLeafW: 48,
+            minLeafH: 40
+        )
+        let minSecond = BSPTree.minRequiredSpan(
+            node: drag.node.second,
+            direction: drag.node.direction,
+            gapPx: gapPx,
+            minLeafW: 48,
+            minLeafH: 40
+        )
+        var lowerRatio = max(AppConstants.minRatio, minFirst / availSpan)
+        var upperRatio = min(AppConstants.maxRatio, 1.0 - (minSecond / availSpan))
+        if lowerRatio > upperRatio {
+            let prop = minFirst / max(1, minFirst + minSecond)
+            let clamped = min(max(prop, AppConstants.minRatio), AppConstants.maxRatio)
+            lowerRatio = clamped
+            upperRatio = clamped
+        }
+
+        let clampedRatio = min(max(rawRatio, lowerRatio), upperRatio)
+        if abs(clampedRatio - rawRatio) > 0.001 {
+            snapLabel = nil
+        }
+        drag.node.ratio = clampedRatio
         dividersById[drag.splitId]?.updateAppearance(hovered: true, dragging: true, snapped: snapLabel != nil)
         layoutAll()
 
@@ -2063,6 +2214,7 @@ final class MosaicWorkspaceController: NSObject,
             if let big = findLargestTileId(), big != tileId { swapTiles(tileId, big) }
         case "resetSplits":   resetAllSplits()
         case "clear":
+            bumpTileLoadEpoch(tileId)
             if focusedTileId == tileId {
                 exitFocusMode(announce: false)
             }
@@ -2177,7 +2329,7 @@ final class MosaicWorkspaceController: NSObject,
         guard sf.x.isFinite, sf.y.isFinite, sf.w.isFinite, sf.h.isFinite, sf.w > 0, sf.h > 0 else {
             return NSRect(x: mainVF.x, y: mainVF.y, width: mainVF.w, height: mainVF.h)
         }
-        var w = max(800.0, sf.w.rounded())
+        var w = max(860.0, sf.w.rounded())
         var h = max(420.0, sf.h.rounded())
         var x = sf.x.rounded()
         var y = sf.y.rounded()
@@ -2267,6 +2419,7 @@ final class MosaicWorkspaceController: NSObject,
     func cleanupResources(saveWindowPrefs: Bool = true) {
         guard !cleanedUp else { return }
         cleanedUp = true
+        cancelPendingImports(bumpEpoch: true)
         setCursorHidden(false)
         closeLayoutsMenu()
         if saveWindowPrefs {
@@ -2585,10 +2738,25 @@ final class MosaicWorkspaceController: NSObject,
         checks["multi_window_independent_and_clean_close"] = (maxNewWinMatches && delegate.workspaces.count == 1 && activePreset == .twoCol)
         checks["new_window_matches_maximized_and_custom_size"] = (maxNewWinMatches && customNewWinMatches)
 
-        // 4b. Minimum window keeps toolbar inside canvas and Layouts dropdown clear of toolbar
+        // 4b. Minimum window (860×420) keeps full toolbar unclipped (both default and Dynamic Wireframe extra) and dropdown clear
         let beforeMinFrame = mainWindow.frame
         mainWindow.setFrame(NSRect(origin: .zero, size: mainWindow.minSize), display: false)
+        setToolbarVisible(true)
         layoutAll()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        layoutAll()
+        let defaultUnclipped = (
+            toolbarHost != nil &&
+            toolbarHost!.frame.width >= ceil(toolbarHost!.fittingSize.width)
+        )
+        applyPreset(.centerStage, announce: false)
+        layoutAll()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        layoutAll()
+        let extraUnclipped = (
+            toolbarHost != nil &&
+            toolbarHost!.frame.width >= ceil(toolbarHost!.fittingSize.width)
+        )
         openLayoutsMenu()
         RunLoop.main.run(until: Date().addingTimeInterval(0.04))
         let minWinOk = (
@@ -2598,9 +2766,11 @@ final class MosaicWorkspaceController: NSObject,
             !layoutsMenuHost!.frame.intersects(toolbarHost!.frame)
         )
         closeLayoutsMenu()
+        applyPreset(.twoCol, announce: false)
         mainWindow.setFrame(beforeMinFrame, display: false)
         layoutAll()
         checks["min_window_toolbar_inside_canvas_and_no_dropdown_overlap"] = minWinOk
+        checks["min_window_toolbar_unclipped_default_and_extra"] = (defaultUnclipped && extraUnclipped)
 
         // 5. Window initial frame logic (maximized vs custom remembered)
         let fDefault = resolveInitialWindowFrame(savedOverride: nil)
@@ -3205,12 +3375,121 @@ final class MosaicWorkspaceController: NSObject,
                 !isFloatingGrid &&
                 mainWindow.level == .normal &&
                 mainWindow.standardWindowButton(.closeButton)?.isHidden == false &&
-                mainWindow.minSize == NSSize(width: 800, height: 420) &&
+                mainWindow.minSize == NSSize(width: 860, height: 420) &&
                 abs(mainWindow.frame.width - normalFrameBefore.width) <= 2 &&
                 abs(mainWindow.frame.height - normalFrameBefore.height) <= 2 &&
                 toastHost?.isHidden == true
             )
         }
+
+        // 22b. Nested divider drags never collapse any leaf to 0 width even at 800×420
+        mainWindow.setFrame(NSRect(x: 0, y: 0, width: 1200, height: 800), display: false)
+        applyPreset(.twoCol, announce: false)
+        layoutAll()
+        if let firstSplitLeaf = BSPTree.collectLeaves(rootNode).first {
+            for _ in 0..<2 { _ = splitTile(firstSplitLeaf, direction: .horizontal) }
+            for node in BSPTree.collectSplits(rootNode).reversed() {
+                if let info = layoutDividerRects[node.id] {
+                    let pt = canvasView.convert(NSPoint(x: info.parentRect.x, y: canvasView.bounds.midY), to: nil)
+                    if let dragEvt = NSEvent.mouseEvent(
+                        with: .leftMouseDragged, location: pt, modifierFlags: [], timestamp: 0,
+                        windowNumber: mainWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                    ) {
+                        dividerDidBeginDrag(node.id)
+                        dividerDidDrag(node.id, event: dragEvt)
+                        dividerDidEndDrag(node.id)
+                    }
+                }
+            }
+            var lr800: [String: TopDownRect] = [:]
+            var dr800: [String: DividerLayoutInfo] = [:]
+            BSPTree.computeLayout(node: rootNode, rect: TopDownRect(x: 0, y: 0, w: 800, h: 420), gapPx: gapPx, leafRects: &lr800, dividerRects: &dr800)
+            checks["nested_divider_drags_never_collapse_leaf_width"] = (!lr800.isEmpty && lr800.values.allSatisfy { $0.w > 0 && $0.h > 0 })
+        } else {
+            checks["nested_divider_drags_never_collapse_leaf_width"] = false
+        }
+
+        // 22c. Small Floating Grid full of occupied tiles never displaces an occupied tile when adding another clip
+        if let sampleClip = videoPaths.first {
+            let extraDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-fgfull-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+            let fiveClips = (1...5).map { extraDir.appendingPathComponent("clip\($0).mp4").path }
+            for path in fiveClips {
+                try? FileManager.default.copyItem(atPath: sampleClip, toPath: path)
+            }
+            clearAllVideos()
+            applyPreset(.twoByTwo, announce: false)
+            enterFloatingGrid(animate: false)
+            mainWindow.setFrame(NSRect(x: 0, y: 0, width: 240, height: 150), display: false)
+            layoutAll()
+            distributeVideos(Array(fiveClips.prefix(4)), targetTileId: nil)
+            let occupiedBefore = Set(loadedTiles.compactMap(\.filePath))
+            distributeVideos([fiveClips[4]], targetTileId: nil)
+            let occupiedAfter = Set(loadedTiles.compactMap(\.filePath))
+            checks["tiny_floating_grid_add_preserves_occupied_tiles"] = (
+                occupiedBefore.count == 4 &&
+                occupiedBefore == occupiedAfter &&
+                totalTileCount == 4 &&
+                videoPool.contains(fiveClips[4])
+            )
+            exitFloatingGrid(animate: false)
+            clearAllVideos()
+            try? FileManager.default.removeItem(at: extraDir)
+        } else {
+            skipped.append("tiny_floating_grid_add_preserves_occupied_tiles")
+        }
+
+        // 22d. Background folder scan respects Clear All, newer tile drop, and completes normally when uncancelled
+        if let sampleClip = videoPaths.first {
+            let scanDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-scan-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: scanDir, withIntermediateDirectories: true)
+            let lateClip = scanDir.appendingPathComponent("late.mp4").path
+            try? FileManager.default.copyItem(atPath: sampleClip, toPath: lateClip)
+            for i in 0..<400 {
+                FileManager.default.createFile(atPath: scanDir.appendingPathComponent("pad-\(i).txt").path, contents: nil)
+            }
+            applyPreset(.twoCol, announce: false)
+            clearAllVideos()
+
+            // Clear All cancels pending scan
+            isSmokeTest = false
+            distributeVideosFromUI([scanDir.path], targetTileId: nil)
+            isSmokeTest = true
+            clearAllVideos()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+            let clearCancelledScan = (loadedTiles.isEmpty && videoPool.isEmpty)
+
+            // Newer direct drop on same tile supersedes pending folder scan
+            var latestDropWon = false
+            if let tid = BSPTree.collectLeaves(rootNode).first, let tile = tilesById[tid] {
+                let winnerPath = videoPaths.last ?? sampleClip
+                isSmokeTest = false
+                distributeVideosFromUI([scanDir.path], targetTileId: tid)
+                isSmokeTest = true
+                distributeVideosFromUI([winnerPath], targetTileId: tid)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+                latestDropWon = (tile.filePath == URL(fileURLWithPath: winnerPath).standardizedFileURL.path)
+            }
+
+            // Uncancelled normal folder scan loads cleanly
+            clearAllVideos()
+            isSmokeTest = false
+            distributeVideosFromUI([scanDir.path], targetTileId: nil)
+            isSmokeTest = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+            let normalScanLoaded = (loadedTiles.count == 1 && videoPool.count == 1)
+
+            clearAllVideos()
+            try? FileManager.default.removeItem(at: scanDir)
+            checks["background_folder_scan_cancelled_by_clear_and_superseded_by_newer_drop"] = (clearCancelledScan && latestDropWon && normalScanLoaded)
+        } else {
+            skipped.append("background_folder_scan_cancelled_by_clear_and_superseded_by_newer_drop")
+        }
+
+        // 22e. Restore 2 Columns before unplayable video check
+        mainWindow.setFrame(normalFrameBefore, display: false)
+        applyPreset(.twoCol, announce: false)
+        layoutAll()
 
         // 23. Unplayable video file unloads cleanly, shows toast, AND exits Focus if focused
         let corruptURL = FileManager.default.temporaryDirectory.appendingPathComponent("mp-corrupt-\(UUID().uuidString).mp4")

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.3"
+    static let fallbackVersion = "13.4"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -429,7 +429,40 @@ enum BSPTree {
         resetRatios(in: node.second)
     }
 
-    /// Computes exact integer-snapped tile & divider geometry so adjacent tiles have zero seam.
+    /// Returns the minimum span (width for `.horizontal`, height for `.vertical`) required by `node`
+    /// so every leaf inside it keeps at least `minLeafW × minLeafH` (plus inter-tile gaps).
+    static func minRequiredSpan(
+        node: LayoutNode?,
+        direction: SplitDirection,
+        gapPx: CGFloat,
+        minLeafW: CGFloat,
+        minLeafH: CGFloat
+    ) -> CGFloat {
+        let leafMin = (direction == .horizontal) ? minLeafW : minLeafH
+        guard let node else { return leafMin }
+        if node.kind == .leaf { return leafMin }
+        let firstMin = minRequiredSpan(
+            node: node.first,
+            direction: direction,
+            gapPx: gapPx,
+            minLeafW: minLeafW,
+            minLeafH: minLeafH
+        )
+        let secondMin = minRequiredSpan(
+            node: node.second,
+            direction: direction,
+            gapPx: gapPx,
+            minLeafW: minLeafW,
+            minLeafH: minLeafH
+        )
+        if node.direction == direction {
+            return firstMin + secondMin + gapPx
+        }
+        return max(firstMin, secondMin)
+    }
+
+    /// Computes exact integer-snapped tile & divider geometry so adjacent tiles have zero seam
+    /// and deeply nested splits never collapse a leaf to zero width or height.
     static func computeLayout(
         node: LayoutNode?,
         rect: TopDownRect,
@@ -443,9 +476,43 @@ enum BSPTree {
             return
         }
         let r = min(max(node.ratio, AppConstants.minRatio), AppConstants.maxRatio)
+        let minLeafW: CGFloat = 32
+        let minLeafH: CGFloat = 24
         if node.direction == .horizontal {
             let availW = max(0, rect.w - gapPx)
-            let w1 = (availW * r).rounded()
+            let minFirst = minRequiredSpan(
+                node: node.first,
+                direction: .horizontal,
+                gapPx: gapPx,
+                minLeafW: minLeafW,
+                minLeafH: minLeafH
+            )
+            let minSecond = minRequiredSpan(
+                node: node.second,
+                direction: .horizontal,
+                gapPx: gapPx,
+                minLeafW: minLeafW,
+                minLeafH: minLeafH
+            )
+            let w1: CGFloat
+            if availW <= 0 {
+                w1 = 0
+            } else if minFirst + minSecond <= availW {
+                let rawW1 = (availW * r).rounded()
+                let lo = minFirst.rounded(.up)
+                let hi = max(lo, (availW - minSecond).rounded(.down))
+                w1 = min(max(rawW1, lo), hi)
+            } else if availW >= 2 {
+                let scale = availW / max(1, minFirst + minSecond)
+                let scaledFirst = max(1, (minFirst * scale).rounded(.down))
+                let scaledSecond = max(1, (minSecond * scale).rounded(.down))
+                let lo = min(scaledFirst, availW - 1)
+                let hi = max(lo, availW - scaledSecond)
+                let rawW1 = (availW * r).rounded()
+                w1 = min(max(rawW1, lo), hi)
+            } else {
+                w1 = (availW * r).rounded()
+            }
             let w2 = max(0, availW - w1)
             let splitX = rect.x + w1 + gapPx * 0.5
             dividerRects[node.id] = DividerLayoutInfo(
@@ -475,7 +542,39 @@ enum BSPTree {
             )
         } else {
             let availH = max(0, rect.h - gapPx)
-            let h1 = (availH * r).rounded()
+            let minFirst = minRequiredSpan(
+                node: node.first,
+                direction: .vertical,
+                gapPx: gapPx,
+                minLeafW: minLeafW,
+                minLeafH: minLeafH
+            )
+            let minSecond = minRequiredSpan(
+                node: node.second,
+                direction: .vertical,
+                gapPx: gapPx,
+                minLeafW: minLeafW,
+                minLeafH: minLeafH
+            )
+            let h1: CGFloat
+            if availH <= 0 {
+                h1 = 0
+            } else if minFirst + minSecond <= availH {
+                let rawH1 = (availH * r).rounded()
+                let lo = minFirst.rounded(.up)
+                let hi = max(lo, (availH - minSecond).rounded(.down))
+                h1 = min(max(rawH1, lo), hi)
+            } else if availH >= 2 {
+                let scale = availH / max(1, minFirst + minSecond)
+                let scaledFirst = max(1, (minFirst * scale).rounded(.down))
+                let scaledSecond = max(1, (minSecond * scale).rounded(.down))
+                let lo = min(scaledFirst, availH - 1)
+                let hi = max(lo, availH - scaledSecond)
+                let rawH1 = (availH * r).rounded()
+                h1 = min(max(rawH1, lo), hi)
+            } else {
+                h1 = (availH * r).rounded()
+            }
             let h2 = max(0, availH - h1)
             let splitY = rect.y + h1 + gapPx * 0.5
             dividerRects[node.id] = DividerLayoutInfo(
@@ -776,13 +875,19 @@ enum MediaFiles {
         return types
     }
 
-    static func expandVideoPaths(_ inputPaths: [String], maxDepth: Int = 16, maxFiles: Int = 2000) -> [String] {
+    static func expandVideoPaths(
+        _ inputPaths: [String],
+        maxDepth: Int = 16,
+        maxFiles: Int = 2000,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> [String] {
         let fm = FileManager.default
         var results: [String] = []
         var seenFiles = Set<String>()
         var seenDirs = Set<String>()
 
         func visit(_ rawPath: String, depth: Int) {
+            if shouldCancel?() == true { return }
             guard results.count < maxFiles, depth <= maxDepth else { return }
             let rawURL = URL(fileURLWithPath: rawPath).standardizedFileURL
             let path = rawURL.path
@@ -800,7 +905,7 @@ enum MediaFiles {
                 guard let names = try? fm.contentsOfDirectory(atPath: path) else { return }
                 let sorted = names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
                 for name in sorted where !name.hasPrefix(".") {
-                    if results.count >= maxFiles { break }
+                    if shouldCancel?() == true || results.count >= maxFiles { break }
                     visit((path as NSString).appendingPathComponent(name), depth: depth + 1)
                 }
             } else if isSupportedVideoPath(path), seenFiles.insert(path).inserted {
@@ -809,9 +914,10 @@ enum MediaFiles {
         }
 
         for p in inputPaths {
-            if results.count >= maxFiles { break }
+            if shouldCancel?() == true || results.count >= maxFiles { break }
             visit(p, depth: 0)
         }
+        if shouldCancel?() == true { return [] }
         return results
     }
 

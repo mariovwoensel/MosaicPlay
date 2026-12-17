@@ -9,7 +9,11 @@ GITHUB_REPO="mariovwoensel/MosaicPlay"
 
 if [[ "${1:-}" == "--build" ]]; then
   shift
-  "$ROOT_DIR/scripts/build.sh" "${1:-}"
+  if (( $# > 0 )); then
+    "$ROOT_DIR/scripts/build.sh" "$1"
+  else
+    "$ROOT_DIR/scripts/build.sh"
+  fi
 fi
 
 if [[ ! -d "$APP_PATH" || ! -f "$APP_PATH/Contents/Info.plist" ]]; then
@@ -25,8 +29,9 @@ if [[ ! -f "$APP_PATH/Contents/Resources/Sparkle-LICENSE.txt" ]]; then
 fi
 
 APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
-if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.3." >&2
+VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
+if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
+  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.4." >&2
   exit 1
 fi
 
@@ -37,7 +42,17 @@ ZIP_NAME="MosaicPlay-${APP_VERSION}.zip"
 
 mkdir -p "$RELEASES_ROOT"
 STAGING_DIR="$(/usr/bin/mktemp -d "$RELEASES_ROOT/.staging.XXXXXX")"
-trap 'rm -rf "$STAGING_DIR"' EXIT
+BACKUP_DIR=""
+cleanup() {
+  rm -rf "$STAGING_DIR"
+  if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+    if [[ -e "$BACKUP_DIR/prev" && ! -e "$RELEASE_DIR" ]]; then
+      mv "$BACKUP_DIR/prev" "$RELEASE_DIR" || true
+    fi
+    rm -rf "$BACKUP_DIR"
+  fi
+}
+trap cleanup EXIT
 STAGED_ZIP="$STAGING_DIR/$ZIP_NAME"
 
 echo "2/4 Archiving MosaicPlay.app v${APP_VERSION} with Apple ditto..."
@@ -70,9 +85,22 @@ fi
 
 "$SPARKLE_BIN/sign_update" --account "$KEYCHAIN_ACCOUNT" --verify "$STAGED_ZIP" "$ED_SIG"
 
-# Publish staged release only after all signature and integrity checks succeed
-rm -rf "$RELEASE_DIR"
-mv "$STAGING_DIR" "$RELEASE_DIR"
+# Publish staged release only after all signature and integrity checks succeed (with rollback on swap failure)
+if [[ -e "$RELEASE_DIR" ]]; then
+  BACKUP_DIR="$(/usr/bin/mktemp -d "$RELEASES_ROOT/.backup.XXXXXX")"
+  mv "$RELEASE_DIR" "$BACKUP_DIR/prev"
+fi
+if ! mv "$STAGING_DIR" "$RELEASE_DIR"; then
+  if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR/prev" ]]; then
+    mv "$BACKUP_DIR/prev" "$RELEASE_DIR" || true
+  fi
+  echo "ERROR: Failed to publish staged release into $RELEASE_DIR" >&2
+  exit 1
+fi
+if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+  rm -rf "$BACKUP_DIR"
+  BACKUP_DIR=""
+fi
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
 
 echo ""

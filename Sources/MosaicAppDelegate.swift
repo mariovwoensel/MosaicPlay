@@ -81,7 +81,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         let paths = urls.map { $0.path }
         guard !paths.isEmpty else { return }
         if let ws = activeWorkspace, ws.mainWindow != nil && ws.rootNode != nil {
-            ws.distributeVideos(paths, targetTileId: nil)
+            ws.distributeVideosFromUI(paths, targetTileId: nil)
             NSApp.activate(ignoringOtherApps: true)
             ws.mainWindow?.makeKeyAndOrderFront(nil)
         } else if !workspaces.isEmpty {
@@ -125,7 +125,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
             ws.mainWindow?.makeKeyAndOrderFront(nil)
         }
         if !paths.isEmpty {
-            ws.distributeVideos(paths, targetTileId: nil)
+            ws.distributeVideosFromUI(paths, targetTileId: nil)
         }
         return ws
     }

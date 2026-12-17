@@ -153,14 +153,6 @@ enum MoveToApplicationsHelper {
             throw NSError(domain: "MoveToApplications", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errMsg])
         }
 
-        // Clear quarantine so macOS doesn't translocate the installed copy
-        let xattr = Process()
-        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattr.arguments = ["-dr", "com.apple.quarantine", stagingURL.path]
-        xattr.standardError = FileHandle.nullDevice
-        try? xattr.run()
-        xattr.waitUntilExit()
-
         // Atomically replace any existing copy in Applications so a failure never leaves the user without an app
         if fm.fileExists(atPath: destinationURL.path) {
             _ = try fm.replaceItemAt(destinationURL, withItemAt: stagingURL, backupItemName: nil, options: [])

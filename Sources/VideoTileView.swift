@@ -557,6 +557,7 @@ final class VideoTileController: NSObject {
     var playerLayer: AVPlayerLayer?
     private var metadataTask: Task<Void, Never>?
     private var transcodeTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
 
     var videoAspect: CGFloat = 9.0 / 16.0
     var zoom: CGFloat = 1.0
@@ -851,13 +852,14 @@ final class VideoTileController: NSObject {
         titleLabel.stringValue = (path as NSString).lastPathComponent
 
         if MediaFiles.requiresFFmpeg(path) {
-            if let cachedURL = FFmpegTranscoder.cachedPlayableURL(for: path) {
+            if let cachedURL = FFmpegTranscoder.cachedPlayableLease(for: path) {
                 attachPlayableAsset(
                     url: cachedURL,
                     sourcePath: path,
                     muted: muted,
                     allowFFmpegFallback: false,
-                    allowCacheRetry: true
+                    allowCacheRetry: true,
+                    adoptingInUseLease: true
                 )
                 return
             }
@@ -866,7 +868,7 @@ final class VideoTileController: NSObject {
                 delegate?.tileDidFailToLoad(id)
                 return
             }
-            startFFmpegConversion(sourcePath: path, ffmpegPath: ffmpegPath)
+            startFFmpegConversion(sourcePath: path, ffmpegPath: ffmpegPath, forceRebuild: false)
             return
         }
 
@@ -875,7 +877,8 @@ final class VideoTileController: NSObject {
             sourcePath: path,
             muted: muted,
             allowFFmpegFallback: true,
-            allowCacheRetry: false
+            allowCacheRetry: false,
+            adoptingInUseLease: false
         )
     }
 
@@ -889,7 +892,10 @@ final class VideoTileController: NSObject {
         }
     }
 
-    private func startFFmpegConversion(sourcePath: String, ffmpegPath: String) {
+    private func startFFmpegConversion(sourcePath: String, ffmpegPath: String, forceRebuild: Bool = false) {
+        transcodeTask?.cancel()
+        metadataTask?.cancel()
+        metadataTask = nil
         emptyOverlay.isHidden = true
         hoverTopBar.isHidden = true
         hoverBottomBar.isHidden = true
@@ -897,27 +903,39 @@ final class VideoTileController: NSObject {
         delegate?.tileDidUpdateToolbar()
 
         let expectedPath = sourcePath
+        let expectedGen = self.loadGeneration
         transcodeTask = Task { @MainActor [weak self] in
             do {
-                let playableURL = try await FFmpegTranscoder.convertToPlayableMP4(
+                let result = try await FFmpegTranscoder.convertToPlayableMP4(
                     sourcePath: expectedPath,
-                    ffmpegPath: ffmpegPath
+                    ffmpegPath: ffmpegPath,
+                    ignoreExistingCache: forceRebuild
                 )
-                guard let self, !Task.isCancelled, self.filePath == expectedPath else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.loadGeneration == expectedGen,
+                      self.filePath == expectedPath else {
+                    FFmpegCacheRegistry.shared.unregisterInUse(result.url)
+                    return
+                }
                 self.setLoadingVisible(false)
                 self.attachPlayableAsset(
-                    url: playableURL,
+                    url: result.url,
                     sourcePath: expectedPath,
                     muted: self.muted,
                     allowFFmpegFallback: false,
-                    allowCacheRetry: false
+                    allowCacheRetry: result.fromCache && !forceRebuild,
+                    adoptingInUseLease: true
                 )
             } catch is CancellationError {
                 return
             } catch FFmpegError.cancelled {
                 return
             } catch {
-                guard let self, !Task.isCancelled, self.filePath == expectedPath else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.loadGeneration == expectedGen,
+                      self.filePath == expectedPath else { return }
                 self.unloadVideo()
                 self.delegate?.tileDidFailToLoad(self.id)
                 self.delegate?.tileDidUpdateToolbar()
@@ -946,7 +964,8 @@ final class VideoTileController: NSObject {
         sourcePath: String,
         muted: Bool,
         allowFFmpegFallback: Bool,
-        allowCacheRetry: Bool
+        allowCacheRetry: Bool,
+        adoptingInUseLease: Bool
     ) {
         releasePlayerObjectsOnly()
 
@@ -960,7 +979,9 @@ final class VideoTileController: NSObject {
         self.playbackPath = url.path
         self.muted = effectiveMuted
 
-        if FFmpegTranscoder.isInsideCacheDirectory(url) {
+        if adoptingInUseLease {
+            self.protectedCacheURL = url
+        } else if FFmpegTranscoder.isInsideCacheDirectory(url) {
             FFmpegCacheRegistry.shared.registerInUse(url)
             self.protectedCacheURL = url
         }
@@ -993,21 +1014,22 @@ final class VideoTileController: NSObject {
 
         // Load exact video display aspect ratio (with preferredTransform for vertical TikToks) and duration asynchronously
         let loadedPath = sourcePath
+        let expectedGen = self.loadGeneration
         let fileName = (sourcePath as NSString).lastPathComponent
         metadataTask = Task { @MainActor [weak self] in
-            guard let self, self.filePath == loadedPath else { return }
+            guard let self, self.loadGeneration == expectedGen, self.filePath == loadedPath else { return }
             @MainActor func handleUnplayable(showFFmpegHint: Bool) {
                 if allowCacheRetry, FFmpegTranscoder.isInsideCacheDirectory(url) {
                     self.releasePlayerObjectsOnly()
                     FFmpegTranscoder.evictCachedFile(at: url)
                     if let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
-                        self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
+                        self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath, forceRebuild: true)
                         return
                     }
                 }
                 if allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
                     self.releasePlayerObjectsOnly()
-                    self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
+                    self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath, forceRebuild: false)
                     return
                 }
                 self.unloadVideo()
@@ -1020,7 +1042,7 @@ final class VideoTileController: NSObject {
 
             do {
                 let (playable, tracks, dur) = try await avAsset.load(.isPlayable, .tracks, .duration)
-                guard !Task.isCancelled, self.filePath == loadedPath else { return }
+                guard !Task.isCancelled, self.loadGeneration == expectedGen, self.filePath == loadedPath else { return }
 
                 let videoTrack = tracks.first(where: { $0.mediaType == .video })
 
@@ -1036,7 +1058,7 @@ final class VideoTileController: NSObject {
                 }
                 if let videoTrack {
                     let (natSize, transform) = try await videoTrack.load(.naturalSize, .preferredTransform)
-                    guard !Task.isCancelled, self.filePath == loadedPath else { return }
+                    guard !Task.isCancelled, self.loadGeneration == expectedGen, self.filePath == loadedPath else { return }
                     let w = abs(natSize.width * transform.a + natSize.height * transform.c)
                     let h = abs(natSize.width * transform.b + natSize.height * transform.d)
                     if w > 0, h > 0 {
@@ -1046,7 +1068,7 @@ final class VideoTileController: NSObject {
                 }
                 self.updateScrubVisual()
             } catch {
-                guard !Task.isCancelled, self.filePath == loadedPath else { return }
+                guard !Task.isCancelled, self.loadGeneration == expectedGen, self.filePath == loadedPath else { return }
                 handleUnplayable(showFFmpegHint: false)
             }
         }
@@ -1060,6 +1082,7 @@ final class VideoTileController: NSObject {
     }
 
     func unloadVideo() {
+        loadGeneration &+= 1
         transcodeTask?.cancel()
         transcodeTask = nil
         metadataTask?.cancel()
