@@ -48,11 +48,25 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
 
     // MARK: - NSApplicationDelegate
 
+    private var normalStartupCompleted = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        if MoveToApplicationsHelper.promptAndMoveIfNeeded(appIcon: loadBundleAppIcon(), startupPaths: pendingStartupPaths) {
+        let movedAndRelaunching = MoveToApplicationsHelper.promptAndMoveIfNeeded(
+            appIcon: loadBundleAppIcon(),
+            startupPaths: pendingStartupPaths
+        ) { [weak self] in
+            self?.completeNormalStartup()
+        }
+        if movedAndRelaunching {
             return
         }
+        completeNormalStartup()
+    }
+
+    private func completeNormalStartup() {
+        guard !normalStartupCompleted else { return }
+        normalStartupCompleted = true
         setupUpdater(start: true)
         buildMainMenu()
 
@@ -330,18 +344,23 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         activeWorkspace?.clearAllVideos()
     }
     @objc private func menuFFmpegSupport() {
+        let icon = loadBundleAppIcon()
         guard let ws = activeWorkspace else {
-            _ = FFmpegDialog.show(missingFormatHint: nil, appIcon: loadBundleAppIcon())
+            Task { @MainActor in
+                _ = await FFmpegDialog.showAsync(missingFormatHint: nil, appIcon: icon)
+            }
             return
         }
         ws.wakeHUD()
         ws.modalOpen = true
         ws.setCursorHidden(false)
-        let configured = FFmpegDialog.show(missingFormatHint: nil, appIcon: loadBundleAppIcon())
-        ws.modalOpen = false
-        ws.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
-        if configured {
-            ws.showToast("FFmpeg configured — all video formats enabled!")
+        Task { @MainActor in
+            let configured = await FFmpegDialog.showAsync(missingFormatHint: nil, appIcon: icon)
+            ws.modalOpen = false
+            ws.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+            if configured {
+                ws.showToast("FFmpeg configured — all video formats enabled!")
+            }
         }
     }
     @objc private func menuSplitH() {

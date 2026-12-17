@@ -220,14 +220,12 @@ final class MosaicWorkspaceController: NSObject,
             let sf = src.frame
             let isSrcMax = abs(sf.width - vf.width) <= 12 && abs(sf.height - vf.height) <= 12
             if isSrcMax {
-                let w = min(vf.width - 64, max(960, (vf.width * 0.86).rounded()))
-                let h = min(vf.height - 48, max(620, (vf.height * 0.86).rounded()))
-                let x = (vf.minX + (vf.width - w) * 0.5).rounded()
-                let y = (vf.minY + (vf.height - h) * 0.5).rounded()
-                initialRect = NSRect(x: x, y: y, width: w, height: h)
+                // Match the default maximized size when the active window is maximized
+                initialRect = NSRect(x: vf.minX.rounded(), y: vf.minY.rounded(), width: vf.width.rounded(), height: vf.height.rounded())
             } else {
-                let w = min(sf.width, vf.width)
-                let h = min(sf.height, vf.height)
+                // Match the custom size the user chose for the main window
+                let w = min(max(800, sf.width), vf.width)
+                let h = min(max(420, sf.height), vf.height)
                 let x = min(max(sf.origin.x + 28, vf.minX), vf.maxX - w)
                 let y = min(max(sf.origin.y - 28, vf.minY), vf.maxY - h)
                 initialRect = NSRect(x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded())
@@ -250,7 +248,7 @@ final class MosaicWorkspaceController: NSObject,
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = false
         win.backgroundColor = .black
-        win.minSize = NSSize(width: 520, height: 360)
+        win.minSize = NSSize(width: 800, height: 420)
         win.collectionBehavior = [.fullScreenPrimary]
         win.acceptsMouseMovedEvents = true
         win.appearance = NSAppearance(named: .vibrantDark)
@@ -547,11 +545,12 @@ final class MosaicWorkspaceController: NSObject,
                 toolbarHost.frame = NSRect(x: tbX, y: tbY, width: tbW, height: tbH)
             } else {
                 let naturalW = ceil(toolbarHost.fittingSize.width)
-                let tbW = max(naturalW, 520)
-                let tbH: CGFloat = 48
-                let clampedW = min(tbW, max(200, W - 24))
-                let centeredX = ((W - clampedW) * 0.5).rounded()
                 let minLeftX: CGFloat = isFullScreen ? 12 : 82
+                let maxAllowedW = max(160, W - minLeftX - 12)
+                let tbW = max(naturalW, 480)
+                let tbH: CGFloat = 48
+                let clampedW = min(tbW, maxAllowedW)
+                let centeredX = ((W - clampedW) * 0.5).rounded()
                 let tbX = max(minLeftX, min(centeredX, W - clampedW - 12))
                 let tbY = H - tbH - 14
                 toolbarHost.frame = NSRect(x: tbX, y: tbY, width: clampedW, height: tbH)
@@ -604,10 +603,11 @@ final class MosaicWorkspaceController: NSObject,
 
         layoutsMenuHost.layoutSubtreeIfNeeded()
         let fit = layoutsMenuHost.fittingSize
-        let menuW: CGFloat = max(248, ceil(fit.width))
-        let menuH: CGFloat = max(200, ceil(fit.height))
-
+        let menuW: CGFloat = min(max(248, ceil(fit.width)), max(180, W - 24))
         let barFrame = toolbarHost?.frame ?? NSRect(x: (W - 640) * 0.5, y: H - 62, width: 640, height: 48)
+        let maxAvailH = max(120, barFrame.minY - 16)
+        let menuH: CGFloat = min(max(120, ceil(fit.height)), maxAvailH)
+
         // Align dropdown neatly beneath the Dynamic Wireframe button at the right end of the layout group
         let rightControlsSpan: CGFloat = 232
         let anchorRightX = barFrame.maxX - rightControlsSpan
@@ -766,7 +766,7 @@ final class MosaicWorkspaceController: NSObject,
 
         win.level = .normal
         win.collectionBehavior = [.fullScreenPrimary]
-        win.minSize = NSSize(width: 520, height: 360)
+        win.minSize = NSSize(width: 800, height: 420)
 
         win.standardWindowButton(.closeButton)?.isHidden = false
         win.standardWindowButton(.miniaturizeButton)?.isHidden = false
@@ -883,7 +883,12 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func findLargestTileId() -> String? {
-        layoutLeafRects.max(by: { $0.value.area < $1.value.area })?.key
+        let ordered = BSPTree.collectLeaves(rootNode)
+        return ordered.max { a, b in
+            let areaA = layoutLeafRects[a]?.area ?? 0
+            let areaB = layoutLeafRects[b]?.area ?? 0
+            return areaA < areaB
+        }
     }
 
     func applyPreset(_ preset: LayoutPreset, announce: Bool) {
@@ -950,6 +955,14 @@ final class MosaicWorkspaceController: NSObject,
         if BSPTree.collectLeaves(root).count >= AppConstants.maxTiles {
             showToast("Maximum \(AppConstants.maxTiles) simultaneous tiles reached")
             return nil
+        }
+        if let rect = layoutLeafRects[tileId] {
+            let minSplitW: CGFloat = 160
+            let minSplitH: CGFloat = 120
+            if (direction == .horizontal && rect.w < minSplitW) || (direction == .vertical && rect.h < minSplitH) {
+                showToast("Tile too small to split further")
+                return nil
+            }
         }
         let res = BSPTree.splitLeaf(in: root, targetId: tileId, direction: direction)
         guard let newLeafId = res.newLeafId else { return nil }
@@ -1036,9 +1049,14 @@ final class MosaicWorkspaceController: NSObject,
             openFilePicker(forTileId: nil, foldersOnly: false)
             return
         }
-        globalPlaying.toggle()
-        if globalPlaying && loaded.allSatisfy({ $0.individuallyPaused }) {
-            for t in loaded { t.individuallyPaused = false }
+        let isEffectivelyPlaying = globalPlaying && loaded.contains { !$0.individuallyPaused }
+        if isEffectivelyPlaying {
+            globalPlaying = false
+        } else {
+            globalPlaying = true
+            if loaded.allSatisfy({ $0.individuallyPaused }) {
+                for t in loaded { t.individuallyPaused = false }
+            }
         }
         updateAllPlayback()
         showToast(globalPlaying ? "Playing All" : "Paused All")
@@ -1213,9 +1231,7 @@ final class MosaicWorkspaceController: NSObject,
     func setTileRate(_ tileId: String, rate: Float) {
         guard let tile = tilesById[tileId] else { return }
         tile.rate = rate
-        if tile.player != nil && globalPlaying && !tile.individuallyPaused {
-            tile.play()
-        }
+        updateAllPlayback()
         showToast("Tile Speed: \(rate)×")
     }
 
@@ -1225,10 +1241,8 @@ final class MosaicWorkspaceController: NSObject,
         globalRate = AppConstants.speedSteps[nextIdx]
         for tile in tilesById.values {
             tile.rate = globalRate
-            if tile.player != nil && globalPlaying && !tile.individuallyPaused {
-                tile.play()
-            }
         }
+        updateAllPlayback()
         showToast("Playback Speed: \(globalRate)×")
     }
 
@@ -1259,6 +1273,7 @@ final class MosaicWorkspaceController: NSObject,
             t.unloadVideo()
             t.updateControlsUI()
         }
+        videoPool.removeAll()
         updateToolbarHUD()
         showToast("Cleared all videos")
     }
@@ -1275,6 +1290,9 @@ final class MosaicWorkspaceController: NSObject,
         if videoPool.isEmpty {
             openFilePicker(forTileId: nil, foldersOnly: true)
             return
+        }
+        if focusedTileId != nil {
+            exitFocusMode(announce: false)
         }
         let hasFFmpeg = FFmpegTranscoder.locateFFmpeg() != nil
         let playablePool = videoPool.filter { path in
@@ -1304,8 +1322,31 @@ final class MosaicWorkspaceController: NSObject,
 
     // MARK: - Smart Multi-Video Loading & File Picker
 
+    func distributeVideosFromUI(_ rawPaths: [String], targetTileId: String?) {
+        let hasDirectory = rawPaths.contains { path in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
+        if !hasDirectory || isSmokeTest {
+            distributeVideos(rawPaths, targetTileId: targetTileId)
+            return
+        }
+        showToast("Scanning folder…", duration: 1.5)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let expanded = MediaFiles.expandVideoPaths(rawPaths)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.applyExpandedVideos(expanded, targetTileId: targetTileId)
+            }
+        }
+    }
+
     func distributeVideos(_ rawPaths: [String], targetTileId: String?) {
         let allPaths = MediaFiles.expandVideoPaths(rawPaths)
+        applyExpandedVideos(allPaths, targetTileId: targetTileId)
+    }
+
+    private func applyExpandedVideos(_ allPaths: [String], targetTileId: String?) {
         guard !allPaths.isEmpty else {
             showToast("No supported videos found")
             return
@@ -1338,6 +1379,11 @@ final class MosaicWorkspaceController: NSObject,
             }
         }
 
+        // Leave Focus mode when distributing multiple clips or targeting a different tile
+        if let fid = focusedTileId, (paths.count > 1 || (targetTileId != nil && targetTileId != fid)) {
+            exitFocusMode(announce: false)
+        }
+
         addToVideoPool(paths)
 
         let existingLoaded = loadedTiles
@@ -1361,11 +1407,31 @@ final class MosaicWorkspaceController: NSObject,
             slots.append(tid)
             used.insert(tid)
         }
+        var emptyLeaves: [String] = []
         for id in leaves where !used.contains(id) {
             if tilesById[id]?.filePath == nil {
-                slots.append(id)
-                used.insert(id)
+                emptyLeaves.append(id)
             }
+        }
+        // Prioritize the hero (largest) empty tile first on spotlight/center layouts when no explicit target was chosen
+        if targetTileId == nil, emptyLeaves.count > 1 {
+            let areas = emptyLeaves.compactMap { layoutLeafRects[$0]?.area }
+            if let maxArea = areas.max(), let minArea = areas.min(), maxArea > minArea * 1.15 {
+                let indexed = Array(emptyLeaves.enumerated())
+                emptyLeaves = indexed.sorted { a, b in
+                    let areaA = layoutLeafRects[a.element]?.area ?? 0
+                    let areaB = layoutLeafRects[b.element]?.area ?? 0
+                    let heroA = areaA > minArea * 1.15
+                    let heroB = areaB > minArea * 1.15
+                    if heroA != heroB { return heroA }
+                    if heroA && heroB && abs(areaA - areaB) > 1 { return areaA > areaB }
+                    return a.offset < b.offset
+                }.map(\.element)
+            }
+        }
+        for id in emptyLeaves {
+            slots.append(id)
+            used.insert(id)
         }
 
         var needed = min(paths.count, AppConstants.maxTiles) - slots.count
@@ -1427,7 +1493,7 @@ final class MosaicWorkspaceController: NSObject,
         guard response == .OK else { return }
         let picked = panel.urls.map { $0.path }
         if !picked.isEmpty {
-            distributeVideos(picked, targetTileId: targetTileId)
+            distributeVideosFromUI(picked, targetTileId: targetTileId)
         }
     }
 
@@ -1767,7 +1833,7 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func canvasReceivedDroppedPaths(_ paths: [String]) {
-        distributeVideos(paths, targetTileId: nil)
+        distributeVideosFromUI(paths, targetTileId: nil)
     }
 
     // MARK: - VideoTileDelegate
@@ -1841,7 +1907,7 @@ final class MosaicWorkspaceController: NSObject,
     func tileDidRequestClose(_ tileId: String) { closeLayoutsMenu(); wakeHUD(); removeOrClearTile(tileId) }
     func tileDidDoubleClick(_ tileId: String) { closeLayoutsMenu(); toggleTilePlayPause(tileId) }
     func tileDidSwap(_ sourceId: String, with targetId: String) { closeLayoutsMenu(); swapTiles(sourceId, targetId) }
-    func tileDidReceiveDroppedPaths(_ paths: [String], on tileId: String) { closeLayoutsMenu(); distributeVideos(paths, targetTileId: tileId) }
+    func tileDidReceiveDroppedPaths(_ paths: [String], on tileId: String) { closeLayoutsMenu(); distributeVideosFromUI(paths, targetTileId: tileId) }
     func tileDidSingleClickToHide(atTopDown point: CGPoint) {
         if layoutsMenuOpen {
             closeLayoutsMenu()
@@ -1855,6 +1921,11 @@ final class MosaicWorkspaceController: NSObject,
     func tileDidUpdateScrubState() { refreshHoverState() }
     func tileDidUpdateToolbar() { updateToolbarHUD() }
     func tileDidShowToast(_ message: String) { showToast(message) }
+    func tileDidFailToLoad(_ tileId: String) {
+        if focusedTileId == tileId {
+            exitFocusMode(announce: false)
+        }
+    }
     func tileDidRequestExitFloatingGrid() { wakeHUD(); exitFloatingGrid(animate: !isSmokeTest) }
 
     // MARK: - Tile Right-Click Context Menu
@@ -2106,8 +2177,8 @@ final class MosaicWorkspaceController: NSObject,
         guard sf.x.isFinite, sf.y.isFinite, sf.w.isFinite, sf.h.isFinite, sf.w > 0, sf.h > 0 else {
             return NSRect(x: mainVF.x, y: mainVF.y, width: mainVF.w, height: mainVF.h)
         }
-        var w = max(520.0, sf.w.rounded())
-        var h = max(360.0, sf.h.rounded())
+        var w = max(800.0, sf.w.rounded())
+        var h = max(420.0, sf.h.rounded())
         var x = sf.x.rounded()
         var y = sf.y.rounded()
 
@@ -2234,6 +2305,7 @@ final class MosaicWorkspaceController: NSObject,
         }
 
         var checks: [String: Bool] = [:]
+        var skipped: [String] = []
 
         // 1. Default layout is 2 Columns (leftmost), 14 total presets (6 top bar + 8 dropdown)
         checks["default_layout_is_2col"] = (activePreset == .twoCol && BSPTree.collectLeaves(rootNode).count == 2)
@@ -2287,10 +2359,18 @@ final class MosaicWorkspaceController: NSObject,
             (Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) == "z3c1hPeez91O2kLMY7I8emkZns43MwW4VI/AnnO05yg="
         )
 
-        // 3. About MosaicPlay & Customize Layouts SwiftUI windows
+        // 3. About MosaicPlay & Customize Layouts SwiftUI windows + Sparkle LICENSE bundled
         delegate.showAboutWindow()
         checks["about_window_created"] = (delegate.aboutWindow != nil && delegate.aboutWindow?.title == "About MosaicPlay")
-        checks["about_window_version_13_2"] = (AppConstants.appVersion == "13.2")
+        let expectedBundleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? AppConstants.fallbackVersion
+        checks["about_window_matches_bundle_version"] = (AppConstants.appVersion == expectedBundleVersion && !AppConstants.appVersion.isEmpty)
+        if let resPath = Bundle.main.resourcePath,
+           Bundle.main.bundleIdentifier == AppConstants.bundleIdentifier {
+            let licensePath = (resPath as NSString).appendingPathComponent("Sparkle-LICENSE.txt")
+            checks["sparkle_license_bundled"] = FileManager.default.fileExists(atPath: licensePath)
+        } else {
+            skipped.append("sparkle_license_bundled")
+        }
 
         delegate.showCustomizeLayoutsWindow()
         checks["customize_layouts_window_created"] = (delegate.customizeLayoutsWindow != nil && delegate.customizeLayoutsWindow?.title == "Customize Layouts")
@@ -2348,6 +2428,16 @@ final class MosaicWorkspaceController: NSObject,
         let ckNorm = FFmpegTranscoder.cacheKey(for: "/tmp/./sample_clip.webm")
         checks["ffmpeg_cache_key_deterministic"] = (ck1.count == 32 && ck1 == ck2)
         checks["ffmpeg_cache_key_normalizes_path"] = (ck1 == ckNorm)
+        // Verify sub-second file modifications at the same path produce distinct cache keys
+        let subSecFile = FileManager.default.temporaryDirectory.appendingPathComponent("mp-subsec-\(UUID().uuidString).mkv")
+        try? Data([1, 1, 1, 1]).write(to: subSecFile)
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1740000000.1)], ofItemAtPath: subSecFile.path)
+        let subKey1 = FFmpegTranscoder.cacheKey(for: subSecFile.path)
+        try? Data([2, 2, 2, 2]).write(to: subSecFile)
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1740000000.9)], ofItemAtPath: subSecFile.path)
+        let subKey2 = FFmpegTranscoder.cacheKey(for: subSecFile.path)
+        try? FileManager.default.removeItem(at: subSecFile)
+        checks["ffmpeg_cache_key_distinguishes_subsecond_writes"] = (subKey1 != subKey2)
         checks["open_panel_allows_extended_formats"] = (MediaFiles.allowedOpenPanelContentTypes().count >= 10)
 
         // 3c. Move to Applications decision logic
@@ -2365,14 +2455,18 @@ final class MosaicWorkspaceController: NSObject,
             MoveToApplicationsHelper.destinationURL(in: URL(fileURLWithPath: "/Applications")).lastPathComponent == "MosaicPlay.app"
         )
 
-        // 3d. expandVideoPaths safely handles symlink loops without crashing
+        // 3d. expandVideoPaths survives symlink loops AND skips nested symlinks pointing outside the chosen folder
         let symRoot = FileManager.default.temporaryDirectory.appendingPathComponent("mp-symtest-\(UUID().uuidString)")
+        let outsideDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-outside-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: symRoot, withIntermediateDirectories: true)
-        let loopLink = symRoot.appendingPathComponent("loop")
-        try? FileManager.default.createSymbolicLink(atPath: loopLink.path, withDestinationPath: symRoot.path)
+        try? FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try? Data([0, 0, 0, 0]).write(to: outsideDir.appendingPathComponent("secret.mp4"))
+        try? FileManager.default.createSymbolicLink(atPath: symRoot.appendingPathComponent("loop").path, withDestinationPath: symRoot.path)
+        try? FileManager.default.createSymbolicLink(atPath: symRoot.appendingPathComponent("escape").path, withDestinationPath: outsideDir.path)
         let symRes = MediaFiles.expandVideoPaths([symRoot.path])
         try? FileManager.default.removeItem(at: symRoot)
-        checks["expand_video_paths_survives_symlink_loop"] = symRes.isEmpty
+        try? FileManager.default.removeItem(at: outsideDir)
+        checks["expand_video_paths_survives_symlink_loop_and_skips_nested_symlinks"] = symRes.isEmpty
 
         // 3e. Menu shortcuts & v13.2 updates (Focus S, Pin Toolbar T, Customize Layouts, no Reopen Last Session)
         let viewSubmenu = NSApp.mainMenu?.item(withTitle: "View")?.submenu
@@ -2465,15 +2559,50 @@ final class MosaicWorkspaceController: NSObject,
             checks["removed_shortcut_opt_cmd_0_ignored"] = (handleCommandKeyEquivalent(optCmdZero) == false)
         }
 
-        // 4. Multi-window support: opening 2nd window keeps independent layout, closing it preserves 1st window
-        let secondWS = delegate.openNewWindow(withPaths: [], activate: false)
-        secondWS.applyPreset(.twoByTwo, announce: false)
-        let multiWinCreated = (delegate.workspaces.count == 2 && activePreset == .twoCol && secondWS.activePreset == .twoByTwo)
-        delegate.workspaceDidClose(secondWS)
-        checks["multi_window_independent_and_clean_close"] = (multiWinCreated && delegate.workspaces.count == 1 && activePreset == .twoCol)
+        // 4. Multi-window support: 2nd window matches maximized or custom size, stays independent, closes cleanly
+        let mainVF = mainVisibleScreenRect()
+        let secondMaxWS = delegate.openNewWindow(withPaths: [], activate: false)
+        secondMaxWS.applyPreset(.twoByTwo, announce: false)
+        let maxNewWinMatches = (
+            delegate.workspaces.count == 2 &&
+            activePreset == .twoCol &&
+            secondMaxWS.activePreset == .twoByTwo &&
+            abs((secondMaxWS.mainWindow?.frame.width ?? 0) - mainVF.w) <= 2 &&
+            abs((secondMaxWS.mainWindow?.frame.height ?? 0) - mainVF.h) <= 2
+        )
+        delegate.workspaceDidClose(secondMaxWS)
+
+        // Resize main window to custom size and confirm New Window matches that chosen custom size
+        let savedBeforeCustomTest = mainWindow.frame
+        mainWindow.setFrame(NSRect(x: mainVF.x + 60, y: mainVF.y + 60, width: 960, height: 640), display: false)
+        let secondCustomWS = delegate.openNewWindow(withPaths: [], activate: false)
+        let customNewWinMatches = (
+            abs((secondCustomWS.mainWindow?.frame.width ?? 0) - 960) <= 2 &&
+            abs((secondCustomWS.mainWindow?.frame.height ?? 0) - 640) <= 2
+        )
+        delegate.workspaceDidClose(secondCustomWS)
+        mainWindow.setFrame(savedBeforeCustomTest, display: false)
+        checks["multi_window_independent_and_clean_close"] = (maxNewWinMatches && delegate.workspaces.count == 1 && activePreset == .twoCol)
+        checks["new_window_matches_maximized_and_custom_size"] = (maxNewWinMatches && customNewWinMatches)
+
+        // 4b. Minimum window keeps toolbar inside canvas and Layouts dropdown clear of toolbar
+        let beforeMinFrame = mainWindow.frame
+        mainWindow.setFrame(NSRect(origin: .zero, size: mainWindow.minSize), display: false)
+        layoutAll()
+        openLayoutsMenu()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        let minWinOk = (
+            toolbarHost != nil &&
+            layoutsMenuHost != nil &&
+            canvasView.bounds.contains(toolbarHost!.frame) &&
+            !layoutsMenuHost!.frame.intersects(toolbarHost!.frame)
+        )
+        closeLayoutsMenu()
+        mainWindow.setFrame(beforeMinFrame, display: false)
+        layoutAll()
+        checks["min_window_toolbar_inside_canvas_and_no_dropdown_overlap"] = minWinOk
 
         // 5. Window initial frame logic (maximized vs custom remembered)
-        let mainVF = mainVisibleScreenRect()
         let fDefault = resolveInitialWindowFrame(savedOverride: nil)
         checks["window_default_maximizes_visible_frame"] = (
             abs(fDefault.width - mainVF.w) <= 2 && abs(fDefault.height - mainVF.h) <= 2
@@ -2545,8 +2674,16 @@ final class MosaicWorkspaceController: NSObject,
 
         let leaves = BSPTree.collectLeaves(rootNode)
         let firstTile = leaves.first.flatMap { tilesById[$0] }
-        checks["videos_loaded_into_tiles"] = (videoPaths.isEmpty || loadedTiles.count == min(videoPaths.count, AppConstants.maxTiles))
-        checks["player_layer_attached"] = (firstTile?.playerLayer != nil)
+        if videoPaths.isEmpty {
+            skipped.append(contentsOf: [
+                "videos_loaded_into_tiles",
+                "player_layer_attached",
+                "avfoundation_async_duration_valid"
+            ])
+        } else {
+            checks["videos_loaded_into_tiles"] = (loadedTiles.count == min(videoPaths.count, AppConstants.maxTiles))
+            checks["player_layer_attached"] = (firstTile?.playerLayer != nil)
+        }
 
         // Verify AVQueuePlayer + AVPlayerLooper real duration & seek on non-layer player (sandbox safe)
         if let firstPath = videoPaths.first {
@@ -2749,7 +2886,9 @@ final class MosaicWorkspaceController: NSObject,
         // 16. Double-click ALWAYS pauses/plays even on a smaller tile in an asymmetric layout (never moves to largest!)
         applyPreset(.onePlusFour, announce: false)
         let onePlusFourLeaves = BSPTree.collectLeaves(rootNode)
-        if onePlusFourLeaves.count >= 2,
+        if videoPaths.count < 2 {
+            skipped.append("double_click_always_pauses_never_moves_to_largest")
+        } else if onePlusFourLeaves.count >= 2,
            let smallId = onePlusFourLeaves.first(where: { $0 != findLargestTileId() && tilesById[$0]?.filePath != nil }),
            let smallTile = tilesById[smallId] {
             globalPlaying = true
@@ -2763,14 +2902,37 @@ final class MosaicWorkspaceController: NSObject,
             checks["double_click_always_pauses_never_moves_to_largest"] = false
         }
 
-        // 17. Focus Video (S): expands focused tile, pauses & mutes others, unmutes focused, Esc does NOT exit, S restores exact state
+        // 16b. Single-press Play after pausing every loaded tile individually
+        if videoPaths.count >= 2 {
+            applyPreset(.twoCol, announce: false)
+            for t in loadedTiles {
+                t.individuallyPaused = false
+            }
+            globalPlaying = true
+            updateAllPlayback()
+            for t in loadedTiles { toggleTilePlayPause(t.id) }
+            let pausedBefore = !toolbarHUD.isPlaying
+            toggleGlobalPlayPause()
+            let resumedInOnePress = (toolbarHUD.isPlaying && globalPlaying && loadedTiles.allSatisfy { !$0.individuallyPaused })
+            checks["single_press_play_after_individual_pauses"] = (pausedBefore && resumedInOnePress)
+            applyPreset(.onePlusFour, announce: false)
+        } else {
+            skipped.append("single_press_play_after_individual_pauses")
+        }
+
+        // 17. Focus Video (S): expands focused tile, pauses & mutes others, unmutes focused, Esc does NOT exit,
+        //     speed/shuffle never wake hidden videos, and S restores exact state
         let focusLeaves = BSPTree.collectLeaves(rootNode)
-        if focusLeaves.count >= 2,
+        if videoPaths.count < 2 {
+            skipped.append(contentsOf: [
+                "focus_video_s_toggle_audio_pause_restore_and_no_esc",
+                "focus_shuffle_and_speed_never_play_hidden_tile"
+            ])
+        } else if focusLeaves.count >= 2,
            let targetId = focusLeaves.first(where: { tilesById[$0]?.filePath != nil }),
            let otherId = focusLeaves.first(where: { $0 != targetId && tilesById[$0]?.filePath != nil }),
            let targetTile = tilesById[targetId],
            let otherTile = tilesById[otherId] {
-            // Set known pre-focus states: target muted, other unmuted & playing
             globalPlaying = true
             targetTile.muted = true; targetTile.player?.isMuted = true; targetTile.individuallyPaused = false
             otherTile.muted = false; otherTile.player?.isMuted = false; otherTile.individuallyPaused = false
@@ -2793,6 +2955,11 @@ final class MosaicWorkspaceController: NSObject,
                     otherTile.individuallyPaused == true
                 )
 
+                // Speed step while focused must NEVER unpause hidden tile
+                stepGlobalRate(1)
+                let speedKeptHiddenPaused = (otherTile.view.isHidden && otherTile.muted && (otherTile.player?.rate ?? 0) == 0)
+                stepGlobalRate(-1)
+
                 // Esc must NOT exit Focus
                 if let escEvent = NSEvent.keyEvent(
                     with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -2812,25 +2979,82 @@ final class MosaicWorkspaceController: NSObject,
                     otherTile.muted == false &&
                     otherTile.individuallyPaused == false
                 )
+
+                // Shuffle while focused exits Focus cleanly so no hidden unmuted player exists
+                enterFocusMode(tileId: targetId)
+                shuffleFromPool()
+                stepGlobalRate(1)
+                let hiddenAfterShuffle = loadedTiles.filter { $0.view.isHidden }
+                let noUnsafeHidden = !hiddenAfterShuffle.contains { ($0.player?.rate ?? 0) != 0 || $0.player?.isMuted == false }
+                stepGlobalRate(-1)
                 checks["focus_video_s_toggle_audio_pause_restore_and_no_esc"] = (enteredFocusOk && escIgnoredOk && exitedFocusOk)
+                checks["focus_shuffle_and_speed_never_play_hidden_tile"] = (speedKeptHiddenPaused && noUnsafeHidden)
             }
         } else {
             checks["focus_video_s_toggle_audio_pause_restore_and_no_esc"] = false
+            checks["focus_shuffle_and_speed_never_play_hidden_tile"] = false
         }
 
-        // 18. Hero presets preserve videos & place hero video in hero tile, all 14 presets build exact tile counts, Reset to Default restores 2 Columns
-        let countBefore = loadedTiles.count
-        let firstLoadedId = findLargestTileId() ?? BSPTree.collectLeaves(rootNode).first { tilesById[$0]?.filePath != nil }
-        applyPreset(.onePlusFour, announce: false)
-        checks["preset_1plus4_has_5_tiles_and_preserves_videos"] = (totalTileCount == 5 && loadedTiles.count == countBefore)
-        if let firstLoadedId {
-            checks["preset_1plus4_places_first_video_in_big_left_tile"] = (findLargestTileId() == firstLoadedId)
-            applyPreset(.centerStage, announce: false)
-            checks["preset_center_stage_places_first_video_in_center_hero"] = (findLargestTileId() == firstLoadedId)
-            applyPreset(.cinemaThree, announce: false)
-            checks["preset_cinema_three_places_first_video_in_top_hero"] = (findLargestTileId() == firstLoadedId)
-            applyPreset(.centerCockpit, announce: false)
-            checks["preset_center_cockpit_places_first_video_in_center_hero"] = (findLargestTileId() == firstLoadedId)
+        // 18. Hero presets preserve videos & place hero video in hero tile, empty Center layouts place clip 1 in center,
+        //     Clear All Videos also forgets shuffle pool, and repeated splits never create zero-width tiles
+        if videoPaths.count >= 2 {
+            // Empty Center Stage & Center + 4 Sides place clip 1 right in the big center tile
+            var emptyCenterOk = true
+            for preset in [LayoutPreset.centerStage, .centerCockpit] {
+                clearAllVideos()
+                applyPreset(preset, announce: false)
+                distributeVideos(videoPaths, targetTileId: nil)
+                if let heroId = findLargestTileId(),
+                   let heroPath = tilesById[heroId]?.filePath {
+                    if URL(fileURLWithPath: heroPath).lastPathComponent != URL(fileURLWithPath: videoPaths[0]).lastPathComponent {
+                        emptyCenterOk = false
+                    }
+                } else {
+                    emptyCenterOk = false
+                }
+            }
+            checks["empty_center_hero_layouts_place_first_clip_in_center"] = emptyCenterOk
+
+            // Clear All Videos clears both tiles AND videoPool
+            clearAllVideos()
+            checks["clear_all_videos_clears_shuffle_pool"] = (loadedTiles.isEmpty && videoPool.isEmpty && !toolbarHUD.hasPool)
+
+            // Reload for preset preservation checks
+            applyPreset(.threeCol, announce: false)
+            distributeVideos(videoPaths, targetTileId: nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+            let countBefore = loadedTiles.count
+            let firstLoadedId = BSPTree.collectLeaves(rootNode).first { tilesById[$0]?.filePath != nil }
+            applyPreset(.onePlusFour, announce: false)
+            checks["preset_1plus4_has_5_tiles_and_preserves_videos"] = (totalTileCount == 5 && loadedTiles.count == countBefore)
+            if let firstLoadedId {
+                checks["preset_1plus4_places_first_video_in_big_left_tile"] = (findLargestTileId() == firstLoadedId)
+                applyPreset(.centerStage, announce: false)
+                checks["preset_center_stage_places_first_video_in_center_hero"] = (findLargestTileId() == firstLoadedId)
+                applyPreset(.cinemaThree, announce: false)
+                checks["preset_cinema_three_places_first_video_in_top_hero"] = (findLargestTileId() == firstLoadedId)
+                applyPreset(.centerCockpit, announce: false)
+                checks["preset_center_cockpit_places_first_video_in_center_hero"] = (findLargestTileId() == firstLoadedId)
+            }
+        } else {
+            skipped.append(contentsOf: [
+                "empty_center_hero_layouts_place_first_clip_in_center",
+                "clear_all_videos_clears_shuffle_pool",
+                "preset_1plus4_places_first_video_in_big_left_tile",
+                "preset_center_stage_places_first_video_in_center_hero",
+                "preset_cinema_three_places_first_video_in_top_hero",
+                "preset_center_cockpit_places_first_video_in_center_hero"
+            ])
+        }
+
+        // Repeated horizontal splits enforce minimum pixel size (never produce zero-width tiles)
+        applyPreset(.twoCol, announce: false)
+        layoutAll()
+        if let splitStartId = BSPTree.collectLeaves(rootNode).first {
+            for _ in 0..<12 { _ = splitTile(splitStartId, direction: .horizontal) }
+            let zeroSized = layoutLeafRects.values.filter { $0.w <= 0 || $0.h <= 0 }.count
+            checks["repeated_splits_enforce_min_tile_size_no_zero_width"] = (zeroSized == 0)
         }
 
         var all14Ok = true
@@ -2981,17 +3205,21 @@ final class MosaicWorkspaceController: NSObject,
                 !isFloatingGrid &&
                 mainWindow.level == .normal &&
                 mainWindow.standardWindowButton(.closeButton)?.isHidden == false &&
-                mainWindow.minSize == NSSize(width: 520, height: 360) &&
+                mainWindow.minSize == NSSize(width: 800, height: 420) &&
                 abs(mainWindow.frame.width - normalFrameBefore.width) <= 2 &&
                 abs(mainWindow.frame.height - normalFrameBefore.height) <= 2 &&
                 toastHost?.isHidden == true
             )
         }
 
-        // 23. Unplayable video file unloads cleanly and shows toast instead of silent black tile
+        // 23. Unplayable video file unloads cleanly, shows toast, AND exits Focus if focused
         let corruptURL = FileManager.default.temporaryDirectory.appendingPathComponent("mp-corrupt-\(UUID().uuidString).mp4")
         try? Data("not-a-valid-mp4-video-stream".utf8).write(to: corruptURL)
         if let testLeafId = BSPTree.collectLeaves(rootNode).last, let testTile = tilesById[testLeafId] {
+            if let validPath = videoPaths.first {
+                testTile.loadVideo(path: validPath, muted: false)
+                enterFocusMode(tileId: testLeafId)
+            }
             toastHost?.isHidden = true
             testTile.loadVideo(path: corruptURL.path, muted: true)
             let deadline = Date().addingTimeInterval(2.5)
@@ -2999,6 +3227,7 @@ final class MosaicWorkspaceController: NSObject,
                 RunLoop.main.run(until: Date().addingTimeInterval(0.03))
             }
             checks["unplayable_video_unloads_instead_of_black_tile"] = (testTile.filePath == nil && toastHost?.isHidden == false)
+            checks["failed_replacement_in_focus_exits_focus_cleanly"] = (focusedTileId == nil)
         } else {
             checks["unplayable_video_unloads_instead_of_black_tile"] = false
         }
@@ -3013,6 +3242,7 @@ final class MosaicWorkspaceController: NSObject,
             "version": AppConstants.appVersion,
             "passed": checks.values.filter { $0 }.count,
             "total": checks.count,
+            "skipped": skipped.sorted(),
             "failed": failed
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),

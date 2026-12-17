@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.2"
+    static let fallbackVersion = "13.3"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -784,7 +784,14 @@ enum MediaFiles {
 
         func visit(_ rawPath: String, depth: Int) {
             guard results.count < maxFiles, depth <= maxDepth else { return }
-            let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+            let rawURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+            let path = rawURL.path
+            // Skip nested symlinks inside selected folders so folder import never escapes the chosen root
+            if depth > 0,
+               let vals = try? rawURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               vals.isSymbolicLink == true {
+                return
+            }
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return }
             if isDir.boolValue {

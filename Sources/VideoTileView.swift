@@ -46,6 +46,7 @@ protocol VideoTileDelegate: AnyObject {
     func tileDidUpdateScrubState()
     func tileDidUpdateToolbar()
     func tileDidShowToast(_ message: String)
+    func tileDidFailToLoad(_ tileId: String)
     func tileDidRequestExitFloatingGrid()
 }
 
@@ -549,6 +550,7 @@ final class VideoTileController: NSObject {
     // Playback & transform state
     var filePath: String?
     var playbackPath: String?
+    private var protectedCacheURL: URL?
     var asset: AVURLAsset?
     var player: AVQueuePlayer?
     var looper: AVPlayerLooper?
@@ -850,11 +852,18 @@ final class VideoTileController: NSObject {
 
         if MediaFiles.requiresFFmpeg(path) {
             if let cachedURL = FFmpegTranscoder.cachedPlayableURL(for: path) {
-                attachPlayableAsset(url: cachedURL, sourcePath: path, muted: muted, allowFFmpegFallback: false)
+                attachPlayableAsset(
+                    url: cachedURL,
+                    sourcePath: path,
+                    muted: muted,
+                    allowFFmpegFallback: false,
+                    allowCacheRetry: true
+                )
                 return
             }
             guard let ffmpegPath = FFmpegTranscoder.locateFFmpeg() else {
                 unloadVideo()
+                delegate?.tileDidFailToLoad(id)
                 return
             }
             startFFmpegConversion(sourcePath: path, ffmpegPath: ffmpegPath)
@@ -865,7 +874,8 @@ final class VideoTileController: NSObject {
             url: URL(fileURLWithPath: path),
             sourcePath: path,
             muted: muted,
-            allowFFmpegFallback: true
+            allowFFmpegFallback: true,
+            allowCacheRetry: false
         )
     }
 
@@ -899,7 +909,8 @@ final class VideoTileController: NSObject {
                     url: playableURL,
                     sourcePath: expectedPath,
                     muted: self.muted,
-                    allowFFmpegFallback: false
+                    allowFFmpegFallback: false,
+                    allowCacheRetry: false
                 )
             } catch is CancellationError {
                 return
@@ -908,16 +919,51 @@ final class VideoTileController: NSObject {
             } catch {
                 guard let self, !Task.isCancelled, self.filePath == expectedPath else { return }
                 self.unloadVideo()
+                self.delegate?.tileDidFailToLoad(self.id)
                 self.delegate?.tileDidUpdateToolbar()
                 self.delegate?.tileDidShowToast("FFmpeg could not convert \((expectedPath as NSString).lastPathComponent)")
             }
         }
     }
 
-    private func attachPlayableAsset(url: URL, sourcePath: String, muted: Bool, allowFFmpegFallback: Bool) {
+    private func releasePlayerObjectsOnly() {
+        player?.pause()
+        looper?.disableLooping()
+        player?.removeAllItems()
+        playerLayer?.removeFromSuperlayer()
+        asset = nil
+        player = nil
+        looper = nil
+        playerLayer = nil
+        if let prevCache = protectedCacheURL {
+            FFmpegCacheRegistry.shared.unregisterInUse(prevCache)
+            protectedCacheURL = nil
+        }
+    }
+
+    private func attachPlayableAsset(
+        url: URL,
+        sourcePath: String,
+        muted: Bool,
+        allowFFmpegFallback: Bool,
+        allowCacheRetry: Bool
+    ) {
+        releasePlayerObjectsOnly()
+
+        let hiddenByFocus = (delegate?.focusedTileId != nil && delegate?.focusedTileId != id)
+        let effectiveMuted = hiddenByFocus ? true : muted
+        if hiddenByFocus {
+            self.individuallyPaused = true
+        }
+
         self.filePath = sourcePath
         self.playbackPath = url.path
-        self.muted = muted
+        self.muted = effectiveMuted
+
+        if FFmpegTranscoder.isInsideCacheDirectory(url) {
+            FFmpegCacheRegistry.shared.registerInUse(url)
+            self.protectedCacheURL = url
+        }
 
         let avAsset = AVURLAsset(url: url)
         let templateItem = AVPlayerItem(asset: avAsset)
@@ -925,7 +971,7 @@ final class VideoTileController: NSObject {
         queuePlayer.automaticallyWaitsToMinimizeStalling = false
         let avLooper = AVPlayerLooper(player: queuePlayer, templateItem: templateItem)
 
-        queuePlayer.isMuted = muted
+        queuePlayer.isMuted = effectiveMuted
         queuePlayer.volume = volume
 
         let layer = AVPlayerLayer(player: queuePlayer)
@@ -950,6 +996,28 @@ final class VideoTileController: NSObject {
         let fileName = (sourcePath as NSString).lastPathComponent
         metadataTask = Task { @MainActor [weak self] in
             guard let self, self.filePath == loadedPath else { return }
+            @MainActor func handleUnplayable(showFFmpegHint: Bool) {
+                if allowCacheRetry, FFmpegTranscoder.isInsideCacheDirectory(url) {
+                    self.releasePlayerObjectsOnly()
+                    FFmpegTranscoder.evictCachedFile(at: url)
+                    if let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
+                        self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
+                        return
+                    }
+                }
+                if allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
+                    self.releasePlayerObjectsOnly()
+                    self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
+                    return
+                }
+                self.unloadVideo()
+                self.updateControlsUI()
+                self.delegate?.tileDidFailToLoad(self.id)
+                self.delegate?.tileDidUpdateToolbar()
+                let hint = showFFmpegHint ? " — install optional FFmpeg or try another file" : ""
+                self.delegate?.tileDidShowToast("Can't play \(fileName)\(hint)")
+            }
+
             do {
                 let (playable, tracks, dur) = try await avAsset.load(.isPlayable, .tracks, .duration)
                 guard !Task.isCancelled, self.filePath == loadedPath else { return }
@@ -958,23 +1026,7 @@ final class VideoTileController: NSObject {
 
                 // If a .mp4/.mov uses an unsupported codec (or has no playable video), auto-convert with FFmpeg if installed, or show a clear error
                 if !playable || videoTrack == nil {
-                    if allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
-                        self.player?.pause()
-                        self.looper?.disableLooping()
-                        self.player?.removeAllItems()
-                        self.playerLayer?.removeFromSuperlayer()
-                        self.asset = nil
-                        self.player = nil
-                        self.looper = nil
-                        self.playerLayer = nil
-                        self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
-                        return
-                    }
-                    self.unloadVideo()
-                    self.updateControlsUI()
-                    self.delegate?.tileDidUpdateToolbar()
-                    let hint = allowFFmpegFallback ? " — install optional FFmpeg or try another file" : ""
-                    self.delegate?.tileDidShowToast("Can't play \(fileName)\(hint)")
+                    handleUnplayable(showFFmpegHint: allowFFmpegFallback)
                     return
                 }
 
@@ -995,26 +1047,11 @@ final class VideoTileController: NSObject {
                 self.updateScrubVisual()
             } catch {
                 guard !Task.isCancelled, self.filePath == loadedPath else { return }
-                if allowFFmpegFallback, let ffmpegPath = FFmpegTranscoder.locateFFmpeg() {
-                    self.player?.pause()
-                    self.looper?.disableLooping()
-                    self.player?.removeAllItems()
-                    self.playerLayer?.removeFromSuperlayer()
-                    self.asset = nil
-                    self.player = nil
-                    self.looper = nil
-                    self.playerLayer = nil
-                    self.startFFmpegConversion(sourcePath: loadedPath, ffmpegPath: ffmpegPath)
-                    return
-                }
-                self.unloadVideo()
-                self.updateControlsUI()
-                self.delegate?.tileDidUpdateToolbar()
-                self.delegate?.tileDidShowToast("Can't play \(fileName)")
+                handleUnplayable(showFFmpegHint: false)
             }
         }
 
-        if let delegate, delegate.globalPlaying && !individuallyPaused {
+        if let delegate, !hiddenByFocus, delegate.globalPlaying && !individuallyPaused {
             play()
         }
         updateControlsUI()
@@ -1028,15 +1065,8 @@ final class VideoTileController: NSObject {
         metadataTask?.cancel()
         metadataTask = nil
         setLoadingVisible(false)
-        player?.pause()
-        looper?.disableLooping()
-        player?.removeAllItems()
-        playerLayer?.removeFromSuperlayer()
+        releasePlayerObjectsOnly()
 
-        asset = nil
-        player = nil
-        looper = nil
-        playerLayer = nil
         filePath = nil
         playbackPath = nil
         videoAspect = 9.0 / 16.0

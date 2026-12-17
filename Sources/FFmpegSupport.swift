@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CryptoKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -100,8 +101,123 @@ final class FFmpegProcessBox: @unchecked Sendable {
         let proc = process
         lock.unlock()
         if let proc, proc.isRunning {
+            let pid = proc.processIdentifier
             proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                if proc.isRunning && pid > 0 {
+                    Darwin.kill(pid, SIGKILL)
+                }
+            }
         }
+    }
+}
+
+/// Thread-safe registry of cached MP4 files currently playing in open tiles and active `.part.mp4` files being written.
+final class FFmpegCacheRegistry: @unchecked Sendable {
+    static let shared = FFmpegCacheRegistry()
+
+    private let lock = NSLock()
+    private var inUseCounts: [String: Int] = [:]
+    private var activePartPaths: Set<String> = []
+    private let cacheMutationLock = NSLock()
+
+    private static func key(for url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    func registerInUse(_ url: URL) {
+        let k = Self.key(for: url)
+        lock.lock()
+        inUseCounts[k, default: 0] += 1
+        lock.unlock()
+    }
+
+    func unregisterInUse(_ url: URL) {
+        let k = Self.key(for: url)
+        lock.lock()
+        if let cur = inUseCounts[k] {
+            if cur <= 1 { inUseCounts.removeValue(forKey: k) }
+            else { inUseCounts[k] = cur - 1 }
+        }
+        lock.unlock()
+    }
+
+    func registerActivePart(_ url: URL) {
+        let k = Self.key(for: url)
+        lock.lock()
+        activePartPaths.insert(k)
+        lock.unlock()
+    }
+
+    func unregisterActivePart(_ url: URL) {
+        let k = Self.key(for: url)
+        lock.lock()
+        activePartPaths.remove(k)
+        lock.unlock()
+    }
+
+    func isProtected(_ url: URL) -> Bool {
+        let k = Self.key(for: url)
+        lock.lock()
+        defer { lock.unlock() }
+        return (inUseCounts[k] ?? 0) > 0 || activePartPaths.contains(k)
+    }
+
+    func withCacheLock<T>(_ body: () throws -> T) rethrows -> T {
+        cacheMutationLock.lock()
+        defer { cacheMutationLock.unlock() }
+        return try body()
+    }
+}
+
+/// Bounds simultaneous FFmpeg conversions across all open windows to prevent CPU/GPU and disk contention.
+actor FFmpegConcurrencyLimiter {
+    static let shared = FFmpegConcurrencyLimiter(maxConcurrent: 2)
+
+    private let maxConcurrent: Int
+    private var running: Int = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try await acquire()
+        defer { release() }
+        return try await operation()
+    }
+
+    private func acquire() async throws {
+        try Task.checkCancellation()
+        if running < maxConcurrent {
+            running += 1
+            return
+        }
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                waiters.append((waiterId, cont))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let removed = waiters.remove(at: idx)
+            removed.continuation.resume(throwing: FFmpegError.cancelled)
+        }
+    }
+
+    private func release() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+            return
+        }
+        running = max(0, running - 1)
     }
 }
 
@@ -209,8 +325,8 @@ enum FFmpegTranscoder {
         return nil
     }
 
-    /// Runs `ffmpeg -version` directly (no shell) while draining stdout asynchronously to prevent pipe deadlocks.
-    static func readVersion(at ffmpegPath: String) -> String? {
+    /// Runs `ffmpeg -version` directly (no shell) with a bounded timeout and stdout cap to prevent hangs/deadlocks.
+    static func readVersion(at ffmpegPath: String, timeoutSeconds: TimeInterval = 5.0) -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: ffmpegPath)
         proc.arguments = ["-nostdin", "-version"]
@@ -218,28 +334,61 @@ enum FFmpegTranscoder {
         let collector = BoundedPipeCollector(limit: 16_384)
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
+
+        let timedOut = TimedOutFlag()
+        let timeoutWork = DispatchWorkItem {
+            timedOut.markTimedOut()
+            if proc.isRunning {
+                let pid = proc.processIdentifier
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                    if proc.isRunning && pid > 0 {
+                        Darwin.kill(pid, SIGKILL)
+                    }
+                }
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+
         do {
             try proc.run()
             collector.startReading(from: pipe)
             proc.waitUntilExit()
+            timeoutWork.cancel()
+            guard !timedOut.isTimedOut, proc.terminationStatus == 0 else { return nil }
             let data = collector.waitAndFinish()
-            guard proc.terminationStatus == 0 else { return nil }
             guard let text = String(data: data, encoding: .utf8) else { return nil }
             return text.split(separator: "\n").first.map(String.init)
         } catch {
+            timeoutWork.cancel()
             return nil
         }
     }
 
-    /// Computes a deterministic SHA-256 cache key from standardized path, file size, and modification date.
+    static func readVersionAsync(at ffmpegPath: String, timeoutSeconds: TimeInterval = 5.0) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            readVersion(at: ffmpegPath, timeoutSeconds: timeoutSeconds)
+        }.value
+    }
+
+    static func isVerifiedVersionString(_ versionLine: String?) -> Bool {
+        guard let line = versionLine?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty else {
+            return false
+        }
+        return line.lowercased().hasPrefix("ffmpeg version")
+    }
+
+    /// Computes a deterministic SHA-256 cache key from settings version, standardized path, size, microsecond mtime, and file identity.
     static func cacheKey(for sourcePath: String) -> String {
         let normalized = URL(fileURLWithPath: sourcePath).standardizedFileURL.path
         let fm = FileManager.default
-        var fingerprint = normalized
+        var fingerprint = "v2|\(normalized)"
         if let attrs = try? fm.attributesOfItem(atPath: normalized) {
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
             let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            fingerprint += "|\(size)|\(Int64(mtime))"
+            let mtimeMicros = Int64((mtime * 1_000_000.0).rounded())
+            let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            fingerprint += "|\(size)|\(mtimeMicros)|\(inode)"
         }
         let digest = SHA256.hash(data: Data(fingerprint.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
@@ -258,44 +407,74 @@ enum FFmpegTranscoder {
         return nil
     }
 
-    /// Removes cached files older than `maxAgeDays` and keeps total cache under `maxTotalBytes`.
-    static func pruneCache(maxAgeDays: Double = 7, maxTotalBytes: Int64 = 2 * 1024 * 1024 * 1024) {
-        let fm = FileManager.default
-        let dir = cacheDirectory
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
+    static func isInsideCacheDirectory(_ url: URL) -> Bool {
+        let dirPath = cacheDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let itemPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return itemPath.hasPrefix(dirPath + "/")
+    }
 
-        let now = Date()
-        let cutoff = now.addingTimeInterval(-maxAgeDays * 86400)
-        // Only remove stale .part.mp4 leftovers older than 1 hour so concurrent conversions are never deleted mid-write
-        let stalePartCutoff = now.addingTimeInterval(-3600)
-        var kept: [(url: URL, size: Int64, date: Date)] = []
-
-        for url in urls {
-            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let mdate = vals?.contentModificationDate ?? Date.distantPast
-            let size = Int64(vals?.fileSize ?? 0)
-            let isPart = url.lastPathComponent.hasSuffix(".part.mp4")
-            if isPart {
-                if mdate < stalePartCutoff {
-                    try? fm.removeItem(at: url)
-                }
-            } else if mdate < cutoff {
-                try? fm.removeItem(at: url)
-            } else {
-                kept.append((url, size, mdate))
-            }
+    static func evictCachedFile(at url: URL) {
+        guard isInsideCacheDirectory(url) else { return }
+        FFmpegCacheRegistry.shared.withCacheLock {
+            guard !FFmpegCacheRegistry.shared.isProtected(url) else { return }
+            try? FileManager.default.removeItem(at: url)
         }
+    }
 
-        // Oldest first if exceeding total cache budget
-        kept.sort { $0.date < $1.date }
-        var total = kept.reduce(Int64(0)) { $0 + $1.size }
-        for item in kept where total > maxTotalBytes {
-            try? fm.removeItem(at: item.url)
-            total -= item.size
+    /// Removes cached files older than `maxAgeDays` and keeps total cache under `maxTotalBytes`,
+    /// never evicting `protecting`, active in-use files, active `.part.mp4` conversions, or the sole newest conversion.
+    static func pruneCache(
+        maxAgeDays: Double = 7,
+        maxTotalBytes: Int64 = 2 * 1024 * 1024 * 1024,
+        protecting protectedURL: URL? = nil
+    ) {
+        FFmpegCacheRegistry.shared.withCacheLock {
+            let fm = FileManager.default
+            let dir = cacheDirectory
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            let protectedPath = protectedURL?.resolvingSymlinksInPath().standardizedFileURL.path
+            let now = Date()
+            let cutoff = now.addingTimeInterval(-maxAgeDays * 86400)
+            let stalePartCutoff = now.addingTimeInterval(-3600)
+            var kept: [(url: URL, size: Int64, date: Date, isProtected: Bool)] = []
+
+            for url in urls {
+                let canonicalPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+                let isExplicitlyProtected = (protectedPath != nil && canonicalPath == protectedPath)
+                    || FFmpegCacheRegistry.shared.isProtected(url)
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let mdate = vals?.contentModificationDate ?? Date.distantPast
+                let size = Int64(vals?.fileSize ?? 0)
+                let isPart = url.lastPathComponent.hasSuffix(".part.mp4")
+
+                if isPart {
+                    if !isExplicitlyProtected && mdate < stalePartCutoff {
+                        try? fm.removeItem(at: url)
+                    }
+                } else if !isExplicitlyProtected && mdate < cutoff {
+                    try? fm.removeItem(at: url)
+                } else {
+                    kept.append((url, size, mdate, isExplicitlyProtected))
+                }
+            }
+
+            // Oldest first if exceeding total cache budget; always retain protected files and the newest single file
+            kept.sort { $0.date < $1.date }
+            var total = kept.reduce(Int64(0)) { $0 + $1.size }
+            var remainingCount = kept.count
+            for item in kept where total > maxTotalBytes {
+                if item.isProtected || remainingCount <= 1 {
+                    continue
+                }
+                try? fm.removeItem(at: item.url)
+                total -= item.size
+                remainingCount -= 1
+            }
         }
     }
 
@@ -306,23 +485,37 @@ enum FFmpegTranscoder {
             includingPropertiesForKeys: [.fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return (0, 0) }
+        var count = 0
         var total: Int64 = 0
-        for u in urls {
+        for u in urls where !u.lastPathComponent.hasSuffix(".part.mp4") {
             let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            count += 1
             total += Int64(sz)
         }
-        return (urls.count, total)
+        return (count, total)
     }
 
     @discardableResult
     static func clearCache() -> Int {
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) else { return 0 }
-        var removed = 0
-        for u in urls {
-            if (try? fm.removeItem(at: u)) != nil { removed += 1 }
+        FFmpegCacheRegistry.shared.withCacheLock {
+            let fm = FileManager.default
+            guard let urls = try? fm.contentsOfDirectory(
+                at: cacheDirectory,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return 0 }
+            let stalePartCutoff = Date().addingTimeInterval(-3600)
+            var removed = 0
+            for u in urls {
+                if FFmpegCacheRegistry.shared.isProtected(u) { continue }
+                if u.lastPathComponent.hasSuffix(".part.mp4") {
+                    let mdate = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                    if mdate >= stalePartCutoff { continue }
+                }
+                if (try? fm.removeItem(at: u)) != nil { removed += 1 }
+            }
+            return removed
         }
-        return removed
     }
 
     /// Converts/remuxes an unsupported video container or codec into a cached AVFoundation-playable `.mp4`.
@@ -355,97 +548,103 @@ enum FFmpegTranscoder {
     }
 
     private static func performConversion(absSourcePath: String, cacheKey key: String, ffmpegPath: String) async throws -> URL {
-        if let existing = cachedPlayableURL(for: absSourcePath) {
-            return existing
-        }
-
-        let fm = FileManager.default
-        try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-
-        guard hasSufficientDiskSpace(at: cacheDirectory) else {
-            throw FFmpegError.conversionFailed("Not enough free disk space to convert this video.")
-        }
-
-        let finalURL = cacheDirectory.appendingPathComponent("\(key).mp4")
-        let partURL = cacheDirectory.appendingPathComponent("\(key)-\(UUID().uuidString).part.mp4")
-
-        defer {
-            if fm.fileExists(atPath: partURL.path) {
-                try? fm.removeItem(at: partURL)
+        try await FFmpegConcurrencyLimiter.shared.withPermit {
+            if let existing = cachedPlayableURL(for: absSourcePath) {
+                return existing
             }
+
+            let fm = FileManager.default
+            try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+            guard hasSufficientDiskSpace(at: cacheDirectory) else {
+                throw FFmpegError.conversionFailed("Not enough free disk space to convert this video.")
+            }
+
+            let finalURL = cacheDirectory.appendingPathComponent("\(key).mp4")
+            let partURL = cacheDirectory.appendingPathComponent("\(key)-\(UUID().uuidString).part.mp4")
+            FFmpegCacheRegistry.shared.registerActivePart(partURL)
+
+            defer {
+                FFmpegCacheRegistry.shared.unregisterActivePart(partURL)
+                if fm.fileExists(atPath: partURL.path) {
+                    try? fm.removeItem(at: partURL)
+                }
+            }
+
+            let baseArgs = [
+                "-nostdin",
+                "-y",
+                "-loglevel", "error",
+                "-protocol_whitelist", "file",
+                "-i", "file:\(absSourcePath)",
+                "-map", "0:v:0",
+                "-map", "0:a:0?"
+            ]
+
+            // 1) Fast lossless remux (works instantly for H.264/HEVC inside .mkv/.ts/.flv)
+            let remuxArgs = baseArgs + [
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                partURL.path
+            ]
+
+            if try await runAndValidate(ffmpegPath: ffmpegPath, arguments: remuxArgs, outputURL: partURL) {
+                try finalizeCacheFile(partURL: partURL, finalURL: finalURL)
+                pruneCache(protecting: finalURL)
+                return finalURL
+            }
+
+            // 2) Apple Silicon hardware-accelerated VideoToolbox H.264 transcode (.webm VP9, .avi, .wmv, etc.)
+            let vtArgs = baseArgs + [
+                "-c:v", "h264_videotoolbox",
+                "-q:v", "68",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                partURL.path
+            ]
+
+            if try await runAndValidate(ffmpegPath: ffmpegPath, arguments: vtArgs, outputURL: partURL) {
+                try finalizeCacheFile(partURL: partURL, finalURL: finalURL)
+                pruneCache(protecting: finalURL)
+                return finalURL
+            }
+
+            // 3) Software libx264 fallback with even-dimension guard for exotic inputs
+            let swArgs = baseArgs + [
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "20",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                partURL.path
+            ]
+
+            let (ok, errText) = try await runProcess(ffmpegPath: ffmpegPath, arguments: swArgs)
+            if ok, await isAVFoundationPlayable(url: partURL) {
+                try finalizeCacheFile(partURL: partURL, finalURL: finalURL)
+                pruneCache(protecting: finalURL)
+                return finalURL
+            }
+
+            throw FFmpegError.conversionFailed(errText)
         }
-
-        let baseArgs = [
-            "-nostdin",
-            "-y",
-            "-loglevel", "error",
-            "-protocol_whitelist", "file",
-            "-i", "file:\(absSourcePath)",
-            "-map", "0:v:0",
-            "-map", "0:a:0?"
-        ]
-
-        // 1) Fast lossless remux (works instantly for H.264/HEVC inside .mkv/.ts/.flv)
-        let remuxArgs = baseArgs + [
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-movflags", "+faststart",
-            partURL.path
-        ]
-
-        if try await runAndValidate(ffmpegPath: ffmpegPath, arguments: remuxArgs, outputURL: partURL) {
-            try finalizeCacheFile(partURL: partURL, finalURL: finalURL)
-            pruneCache()
-            return finalURL
-        }
-
-        // 2) Apple Silicon hardware-accelerated VideoToolbox H.264 transcode (.webm VP9, .avi, .wmv, etc.)
-        let vtArgs = baseArgs + [
-            "-c:v", "h264_videotoolbox",
-            "-q:v", "68",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-movflags", "+faststart",
-            partURL.path
-        ]
-
-        if try await runAndValidate(ffmpegPath: ffmpegPath, arguments: vtArgs, outputURL: partURL) {
-            try finalizeCacheFile(partURL: partURL, finalURL: finalURL)
-            pruneCache()
-            return finalURL
-        }
-
-        // 3) Software libx264 fallback with even-dimension guard for exotic inputs
-        let swArgs = baseArgs + [
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "20",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-movflags", "+faststart",
-            partURL.path
-        ]
-
-        let (ok, errText) = try await runProcess(ffmpegPath: ffmpegPath, arguments: swArgs)
-        if ok, await isAVFoundationPlayable(url: partURL) {
-            try finalizeCacheFile(partURL: partURL, finalURL: finalURL)
-            pruneCache()
-            return finalURL
-        }
-
-        throw FFmpegError.conversionFailed(errText)
     }
 
     private static func finalizeCacheFile(partURL: URL, finalURL: URL) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: finalURL.path) {
-            _ = try fm.replaceItemAt(finalURL, withItemAt: partURL, backupItemName: nil, options: [])
-        } else {
-            try fm.moveItem(at: partURL, to: finalURL)
+        try FFmpegCacheRegistry.shared.withCacheLock {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: finalURL.path) {
+                _ = try fm.replaceItemAt(finalURL, withItemAt: partURL, backupItemName: nil, options: [])
+            } else {
+                try fm.moveItem(at: partURL, to: finalURL)
+            }
         }
     }
 
@@ -552,25 +751,58 @@ enum FFmpegTranscoder {
 @MainActor
 enum FFmpegDialog {
     /// Shows FFmpeg installation status, setup instructions, binary picker, and cache controls.
-    /// Returns `true` if the user newly located/configured a valid FFmpeg binary.
+    /// Probes FFmpeg version off the main thread with a bounded timeout before presenting the dialog.
+    static func showAsync(missingFormatHint: String? = nil, appIcon: NSImage?) async -> Bool {
+        let detectedPath = FFmpegTranscoder.locateFFmpeg()
+        var versionLine: String? = nil
+        if let ffmpegPath = detectedPath {
+            versionLine = await FFmpegTranscoder.readVersionAsync(at: ffmpegPath, timeoutSeconds: 5.0)
+        }
+        return await presentDialog(
+            detectedPath: detectedPath,
+            versionLine: versionLine,
+            missingFormatHint: missingFormatHint,
+            appIcon: appIcon
+        )
+    }
+
     @discardableResult
     static func show(missingFormatHint: String? = nil, appIcon: NSImage?) -> Bool {
         let detectedPath = FFmpegTranscoder.locateFFmpeg()
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        if let appIcon { alert.icon = appIcon }
+        let versionLine = detectedPath.flatMap { FFmpegTranscoder.readVersion(at: $0, timeoutSeconds: 5.0) }
+        return presentDialogSync(
+            detectedPath: detectedPath,
+            versionLine: versionLine,
+            missingFormatHint: missingFormatHint,
+            appIcon: appIcon
+        )
+    }
 
+    private static func presentDialog(
+        detectedPath: String?,
+        versionLine: String?,
+        missingFormatHint: String?,
+        appIcon: NSImage?
+    ) async -> Bool {
         if let ffmpegPath = detectedPath {
-            let versionLine = FFmpegTranscoder.readVersion(at: ffmpegPath) ?? "Detected executable"
+            let verified = FFmpegTranscoder.isVerifiedVersionString(versionLine)
             let stats = FFmpegTranscoder.cacheStats()
             let mb = String(format: "%.1f MB", Double(stats.totalBytes) / (1024.0 * 1024.0))
 
-            alert.messageText = "Optional FFmpeg Support: Active"
+            let alert = NSAlert()
+            alert.alertStyle = verified ? .informational : .warning
+            if let appIcon { alert.icon = appIcon }
+            alert.messageText = verified
+                ? "Optional FFmpeg Support: Active"
+                : "Optional FFmpeg Support: Found (Unverified)"
+            let versionDisplay = verified
+                ? (versionLine ?? "")
+                : "Could not verify FFmpeg version (timed out or unexpected output)"
             alert.informativeText = """
             MosaicPlay plays .mp4, .mov, and .m4v natively, and automatically uses your installed FFmpeg to play .mkv, .webm, .avi, .wmv, .flv, .ts, and other formats.
 
             Binary: \(ffmpegPath)
-            Version: \(versionLine)
+            Version: \(versionDisplay)
             Converted Cache: \(stats.fileCount) file\(stats.fileCount == 1 ? "" : "s") (\(mb))
             """
             alert.addButton(withTitle: "OK")
@@ -581,12 +813,15 @@ enum FFmpegDialog {
 
             let resp = alert.runModal()
             if resp == .alertSecondButtonReturn {
-                return pickCustomFFmpegBinary(appIcon: appIcon)
+                return await pickCustomFFmpegBinaryAsync(appIcon: appIcon)
             } else if resp == .alertThirdButtonReturn {
                 FFmpegTranscoder.clearCache()
             }
             return false
         } else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            if let appIcon { alert.icon = appIcon }
             alert.messageText = missingFormatHint != nil
                 ? "Install Optional FFmpeg to Play \(missingFormatHint!)"
                 : "Optional FFmpeg Support: Not Installed"
@@ -609,15 +844,88 @@ enum FFmpegDialog {
                 pb.setString("brew install ffmpeg", forType: .string)
                 return false
             } else if resp == .alertSecondButtonReturn {
-                return pickCustomFFmpegBinary(appIcon: appIcon)
+                return await pickCustomFFmpegBinaryAsync(appIcon: appIcon)
             }
             return false
         }
     }
 
-    private static func pickCustomFFmpegBinary(appIcon: NSImage?) -> Bool {
+    private static func presentDialogSync(
+        detectedPath: String?,
+        versionLine: String?,
+        missingFormatHint: String?,
+        appIcon: NSImage?
+    ) -> Bool {
+        if let ffmpegPath = detectedPath {
+            let verified = FFmpegTranscoder.isVerifiedVersionString(versionLine)
+            let stats = FFmpegTranscoder.cacheStats()
+            let mb = String(format: "%.1f MB", Double(stats.totalBytes) / (1024.0 * 1024.0))
+
+            let alert = NSAlert()
+            alert.alertStyle = verified ? .informational : .warning
+            if let appIcon { alert.icon = appIcon }
+            alert.messageText = verified
+                ? "Optional FFmpeg Support: Active"
+                : "Optional FFmpeg Support: Found (Unverified)"
+            let versionDisplay = verified
+                ? (versionLine ?? "")
+                : "Could not verify FFmpeg version (timed out or unexpected output)"
+            alert.informativeText = """
+            MosaicPlay plays .mp4, .mov, and .m4v natively, and automatically uses your installed FFmpeg to play .mkv, .webm, .avi, .wmv, .flv, .ts, and other formats.
+
+            Binary: \(ffmpegPath)
+            Version: \(versionDisplay)
+            Converted Cache: \(stats.fileCount) file\(stats.fileCount == 1 ? "" : "s") (\(mb))
+            """
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Change FFmpeg Location…")
+            if stats.fileCount > 0 {
+                alert.addButton(withTitle: "Clear Cache")
+            }
+
+            let resp = alert.runModal()
+            if resp == .alertSecondButtonReturn {
+                return pickCustomFFmpegBinarySync(appIcon: appIcon)
+            } else if resp == .alertThirdButtonReturn {
+                FFmpegTranscoder.clearCache()
+            }
+            return false
+        } else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            if let appIcon { alert.icon = appIcon }
+            alert.messageText = missingFormatHint != nil
+                ? "Install Optional FFmpeg to Play \(missingFormatHint!)"
+                : "Optional FFmpeg Support: Not Installed"
+            alert.informativeText = """
+            MosaicPlay plays .mp4, .mov, .m4v, and .3gp natively with Apple AVFoundation.
+
+            To also play .mkv, .webm, .avi, .wmv, .flv, .ts, and other formats, install FFmpeg via Homebrew in Terminal:
+              brew install ffmpeg
+
+            Or if you already downloaded a standalone ffmpeg binary, click "Locate ffmpeg…" below.
+            """
+            alert.addButton(withTitle: "Copy \"brew install ffmpeg\"")
+            alert.addButton(withTitle: "Locate ffmpeg…")
+            alert.addButton(withTitle: "OK")
+
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString("brew install ffmpeg", forType: .string)
+                return false
+            } else if resp == .alertSecondButtonReturn {
+                return pickCustomFFmpegBinarySync(appIcon: appIcon)
+            }
+            return false
+        }
+    }
+
+    private static func makeFFmpegOpenPanel() -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.title = "Locate ffmpeg Executable"
+        panel.message = "MosaicPlay will execute the selected file with '-version' to verify it is a working FFmpeg binary."
         panel.prompt = "Select"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -626,24 +934,48 @@ enum FFmpegDialog {
         if FileManager.default.fileExists(atPath: "/opt/homebrew/bin") {
             panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
         }
+        return panel
+    }
 
+    private static func pickCustomFFmpegBinaryAsync(appIcon: NSImage?) async -> Bool {
+        let panel = makeFFmpegOpenPanel()
         guard panel.runModal() == .OK, let url = panel.url else { return false }
-        let path = url.path
+        let path = url.resolvingSymlinksInPath().path
 
-        guard FileManager.default.isExecutableFile(atPath: path),
-              let ver = FFmpegTranscoder.readVersion(at: path),
-              ver.lowercased().hasPrefix("ffmpeg version") else {
-            let err = NSAlert()
-            err.alertStyle = .warning
-            if let appIcon { err.icon = appIcon }
-            err.messageText = "Not a Valid FFmpeg Executable"
-            err.informativeText = "The selected file could not be verified as an executable ffmpeg binary."
-            err.addButton(withTitle: "OK")
-            err.runModal()
+        let isExec = FileManager.default.isExecutableFile(atPath: path)
+        let ver = isExec ? await FFmpegTranscoder.readVersionAsync(at: path, timeoutSeconds: 5.0) : nil
+        guard isExec, FFmpegTranscoder.isVerifiedVersionString(ver) else {
+            showInvalidBinaryAlert(appIcon: appIcon)
             return false
         }
 
         UserDefaults.standard.set(path, forKey: FFmpegTranscoder.customPathDefaultsKey)
         return true
+    }
+
+    private static func pickCustomFFmpegBinarySync(appIcon: NSImage?) -> Bool {
+        let panel = makeFFmpegOpenPanel()
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        let path = url.resolvingSymlinksInPath().path
+
+        guard FileManager.default.isExecutableFile(atPath: path),
+              let ver = FFmpegTranscoder.readVersion(at: path, timeoutSeconds: 5.0),
+              FFmpegTranscoder.isVerifiedVersionString(ver) else {
+            showInvalidBinaryAlert(appIcon: appIcon)
+            return false
+        }
+
+        UserDefaults.standard.set(path, forKey: FFmpegTranscoder.customPathDefaultsKey)
+        return true
+    }
+
+    private static func showInvalidBinaryAlert(appIcon: NSImage?) {
+        let err = NSAlert()
+        err.alertStyle = .warning
+        if let appIcon { err.icon = appIcon }
+        err.messageText = "Not a Valid FFmpeg Executable"
+        err.informativeText = "The selected file could not be verified as an executable ffmpeg binary."
+        err.addButton(withTitle: "OK")
+        err.runModal()
     }
 }

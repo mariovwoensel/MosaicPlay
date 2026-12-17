@@ -2,7 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.2}"
+APP_VERSION="${1:-13.3}"
+if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.3." >&2
+  exit 1
+fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
 VERSIONS_DIR="$ROOT_DIR/versions"
 BUILD_DIR="$ROOT_DIR/build"
@@ -103,8 +107,13 @@ for bin in \
   chmod 755 "$bin"
 done
 
-echo "4/5 Installing AppIcon.icns and Info.plist (Version ${APP_VERSION})..."
+echo "4/5 Installing AppIcon.icns, Sparkle LICENSE, and Info.plist (Version ${APP_VERSION})..."
 cp "$BUILD_DIR/AppIcon.icns" "$STAGE_APP/Contents/Resources/AppIcon.icns"
+if [[ ! -f "$SPARKLE_DIR/LICENSE" ]]; then
+  echo "ERROR: Sparkle LICENSE not found at $SPARKLE_DIR/LICENSE" >&2
+  exit 1
+fi
+cp "$SPARKLE_DIR/LICENSE" "$STAGE_APP/Contents/Resources/Sparkle-LICENSE.txt"
 
 cat << PLIST > "$STAGE_APP/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -198,7 +207,7 @@ echo "5/5 Signing Sparkle.framework and MosaicPlay.app inside-out (ad-hoc, arm64
 # Only archive previous unedited MosaicPlay.app and replace it after the new build compiles and verifies cleanly
 if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
   CURRENT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "")"
-  if [[ -n "$CURRENT_VER" && "$CURRENT_VER" != "$APP_VERSION" ]]; then
+  if [[ "$CURRENT_VER" =~ ^[0-9]+(\.[0-9]+)*$ && "$CURRENT_VER" != "$APP_VERSION" ]]; then
     ARCHIVE_PATH="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app"
     mkdir -p "$VERSIONS_DIR"
     if [[ ! -d "$ARCHIVE_PATH" ]]; then

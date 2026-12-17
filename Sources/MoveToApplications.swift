@@ -57,9 +57,13 @@ enum MoveToApplicationsHelper {
     }
 
     /// Prompts the user to move the app into Applications if launched from outside `/Applications` or `~/Applications`.
-    /// Returns `true` if the app was moved and relaunched (caller should skip further startup and let app terminate).
+    /// Returns `true` if the app was moved and a relaunch was initiated (caller should defer normal startup unless `onRelaunchFailed` fires).
     @discardableResult
-    static func promptAndMoveIfNeeded(appIcon: NSImage?, startupPaths: [String] = []) -> Bool {
+    static func promptAndMoveIfNeeded(
+        appIcon: NSImage?,
+        startupPaths: [String] = [],
+        onRelaunchFailed: (@MainActor () -> Void)? = nil
+    ) -> Bool {
         let bundleURL = Bundle.main.bundleURL
         let decision = evaluate(bundlePath: bundleURL.path)
         guard decision.shouldPrompt else { return false }
@@ -97,12 +101,20 @@ enum MoveToApplicationsHelper {
         }
 
         do {
-            try installBundle(from: bundleURL, to: destinationURL, decision: decision)
-            relaunchInstalledApp(at: destinationURL, startupPaths: startupPaths)
+            try installBundle(from: bundleURL, to: destinationURL)
+            relaunchInstalledApp(
+                at: destinationURL,
+                sourceURL: bundleURL,
+                decision: decision,
+                appIcon: appIcon,
+                startupPaths: startupPaths,
+                onRelaunchFailed: onRelaunchFailed
+            )
             return true
         } catch {
             let errAlert = NSAlert()
             errAlert.alertStyle = .warning
+            if let appIcon { errAlert.icon = appIcon }
             errAlert.messageText = "Could not move \(AppConstants.appName)"
             errAlert.informativeText = "You can drag \(appName) into your Applications folder manually in Finder.\n\n(\(error.localizedDescription))"
             errAlert.addButton(withTitle: "OK")
@@ -111,7 +123,7 @@ enum MoveToApplicationsHelper {
         }
     }
 
-    private static func installBundle(from sourceURL: URL, to destinationURL: URL, decision: Decision) throws {
+    private static func installBundle(from sourceURL: URL, to destinationURL: URL) throws {
         let fm = FileManager.default
 
         // Stage into a sibling temp path first so the swap is clean and safe
@@ -155,14 +167,16 @@ enum MoveToApplicationsHelper {
         } else {
             try fm.moveItem(at: stagingURL, to: destinationURL)
         }
-
-        // Move the original copy (e.g. from ~/Downloads) to Trash, unless running from read-only AppTranslocation or local dev repo
-        if !decision.isTranslocated && !decision.isDevWorkspace && fm.isDeletableFile(atPath: sourceURL.path) {
-            try? fm.trashItem(at: sourceURL, resultingItemURL: nil)
-        }
     }
 
-    private static func relaunchInstalledApp(at appURL: URL, startupPaths: [String]) {
+    private static func relaunchInstalledApp(
+        at appURL: URL,
+        sourceURL: URL,
+        decision: Decision,
+        appIcon: NSImage?,
+        startupPaths: [String],
+        onRelaunchFailed: (@MainActor () -> Void)?
+    ) {
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
         config.activates = true
@@ -171,18 +185,34 @@ enum MoveToApplicationsHelper {
             .filter { FileManager.default.fileExists(atPath: $0) }
             .map { URL(fileURLWithPath: $0) }
 
+        let handleCompletion: @Sendable (NSRunningApplication?, Error?) -> Void = { _, error in
+            let errMsg = error?.localizedDescription
+            Task { @MainActor in
+                if let errMsg {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    if let appIcon { alert.icon = appIcon }
+                    alert.messageText = "Could Not Relaunch \(AppConstants.appName)"
+                    alert.informativeText = "\(AppConstants.appName) was copied to Applications, but macOS could not launch the new copy automatically (\(errMsg)). Continuing with this session."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                    onRelaunchFailed?()
+                    return
+                }
+
+                // Only move the original bundle to Trash after the installed copy confirmed launch
+                let fm = FileManager.default
+                if !decision.isTranslocated && !decision.isDevWorkspace && fm.isDeletableFile(atPath: sourceURL.path) {
+                    try? fm.trashItem(at: sourceURL, resultingItemURL: nil)
+                }
+                NSApp.terminate(nil)
+            }
+        }
+
         if !existingURLs.isEmpty {
-            NSWorkspace.shared.open(existingURLs, withApplicationAt: appURL, configuration: config) { _, _ in
-                Task { @MainActor in
-                    NSApp.terminate(nil)
-                }
-            }
+            NSWorkspace.shared.open(existingURLs, withApplicationAt: appURL, configuration: config, completionHandler: handleCompletion)
         } else {
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
-                Task { @MainActor in
-                    NSApp.terminate(nil)
-                }
-            }
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: handleCompletion)
         }
     }
 }
