@@ -460,6 +460,19 @@ enum FFmpegTranscoder {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Lock-free, read-only existence check for a cached playable MP4.
+    /// Does not modify file timestamps or acquire the global cache mutation lock, making it safe and fast
+    /// for bulk background classification and shuffle-pool filtering.
+    static func hasCachedPlayableFile(for sourcePath: String) -> Bool {
+        let url = cacheDirectory.appendingPathComponent("\(cacheKey(for: sourcePath)).mp4")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value > 1024 {
+            return true
+        }
+        return false
+    }
+
     static func cachedPlayableURL(for sourcePath: String) -> URL? {
         FFmpegCacheRegistry.shared.withCacheLock {
             let url = cacheDirectory.appendingPathComponent("\(cacheKey(for: sourcePath)).mp4")
@@ -628,17 +641,35 @@ enum FFmpegTranscoder {
         }
     }
 
-    private static let minFreeDiskBytes: Int64 = 200 * 1024 * 1024 // 200 MB safety floor
+    static let minFreeDiskBytes: Int64 = 200 * 1024 * 1024 // 200 MiB safety floor
     private static let processTimeoutSeconds: TimeInterval = 300   // 5-minute safety timeout
 
+    /// Pure disk-space evaluator: treats measured `0` (or anything below `minRequiredBytes`) as insufficient,
+    /// while returning `true` only when neither capacity key is available from the volume.
+    static func evaluateDiskSpace(
+        importantBytes: Int64?,
+        basicBytes: Int?,
+        minRequiredBytes: Int64 = minFreeDiskBytes
+    ) -> Bool {
+        if let important = importantBytes, important >= 0 {
+            return important >= minRequiredBytes
+        }
+        if let basic = basicBytes, basic >= 0 {
+            return Int64(basic) >= minRequiredBytes
+        }
+        return true
+    }
+
     private static func hasSufficientDiskSpace(at directory: URL) -> Bool {
-        if let vals = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
-            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
-                return important >= minFreeDiskBytes
-            }
-            if let basic = vals.volumeAvailableCapacity, basic > 0 {
-                return Int64(basic) >= minFreeDiskBytes
-            }
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        let probeURL = FileManager.default.fileExists(atPath: directory.path)
+            ? directory
+            : directory.deletingLastPathComponent()
+        if let vals = try? probeURL.resourceValues(forKeys: keys) {
+            return evaluateDiskSpace(
+                importantBytes: vals.volumeAvailableCapacityForImportantUsage,
+                basicBytes: vals.volumeAvailableCapacity
+            )
         }
         return true
     }

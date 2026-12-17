@@ -120,6 +120,18 @@ struct SavedFocusTileState {
     let individuallyPaused: Bool
 }
 
+struct PoolAddResult: Sendable {
+    let added: Int
+    let duplicates: Int
+    let rejectedAtCap: Int
+}
+
+private struct ClassifiedImportBatch: Sendable {
+    let allPaths: [String]
+    let playableWithoutFFmpeg: [String]
+    let missingFFmpegExts: [String]
+}
+
 // MARK: - Main Workspace Controller (One Per Open Window)
 
 @MainActor
@@ -199,8 +211,11 @@ final class MosaicWorkspaceController: NSObject,
 
     // Background import & shuffle lifecycle guards
     private var importEpoch: UInt64 = 0
+    private var shuffleEpoch: UInt64 = 0
+    private var playbackEpoch: UInt64 = 0
     private var tileLoadEpochs: [String: UInt64] = [:]
     private var activeImportTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingShuffleTask: Task<Void, Never>?
 
     init(
         appDelegate: MosaicAppDelegate? = nil,
@@ -803,6 +818,7 @@ final class MosaicWorkspaceController: NSObject,
 
     func enterFocusMode(tileId: String) {
         guard let target = tilesById[tileId], target.filePath != nil else { return }
+        cancelPendingShuffle()
         closeLayoutsMenu()
 
         if focusedTileId != nil {
@@ -897,6 +913,7 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func applyPreset(_ preset: LayoutPreset, announce: Bool) {
+        cancelPendingShuffle()
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
@@ -955,6 +972,7 @@ final class MosaicWorkspaceController: NSObject,
 
     @discardableResult
     func splitTile(_ tileId: String, direction: SplitDirection) -> VideoTileController? {
+        cancelPendingShuffle()
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
@@ -984,6 +1002,7 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func removeOrClearTile(_ tileId: String) {
+        cancelPendingShuffle()
         if focusedTileId == tileId {
             exitFocusMode(announce: false)
         }
@@ -1016,6 +1035,7 @@ final class MosaicWorkspaceController: NSObject,
 
     func swapTiles(_ idA: String, _ idB: String) {
         guard idA != idB, tilesById[idA] != nil, tilesById[idB] != nil else { return }
+        cancelPendingShuffle()
         bumpTileLoadEpoch(idA)
         bumpTileLoadEpoch(idB)
         let targetHadVideo = (tilesById[idB]?.filePath != nil)
@@ -1043,6 +1063,7 @@ final class MosaicWorkspaceController: NSObject,
 
     func toggleGlobalPlayPause() {
         if let fid = focusedTileId, let focused = tilesById[fid], focused.player != nil {
+            playbackEpoch &+= 1
             focused.individuallyPaused.toggle()
             if !focused.individuallyPaused {
                 globalPlaying = true
@@ -1060,6 +1081,7 @@ final class MosaicWorkspaceController: NSObject,
             openFilePicker(forTileId: nil, foldersOnly: false)
             return
         }
+        playbackEpoch &+= 1
         let isEffectivelyPlaying = globalPlaying && loaded.contains { !$0.individuallyPaused }
         if isEffectivelyPlaying {
             globalPlaying = false
@@ -1075,6 +1097,7 @@ final class MosaicWorkspaceController: NSObject,
 
     func toggleTilePlayPause(_ tileId: String) {
         guard let tile = tilesById[tileId], tile.player != nil else { return }
+        playbackEpoch &+= 1
         if !globalPlaying {
             globalPlaying = true
             for t in tilesById.values where t.filePath != nil && t.id != tileId {
@@ -1089,6 +1112,7 @@ final class MosaicWorkspaceController: NSObject,
 
     func restartAllVideos() {
         if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
+            playbackEpoch &+= 1
             focused.seek(to: 0, exact: true)
             focused.individuallyPaused = false
             globalPlaying = true
@@ -1100,6 +1124,7 @@ final class MosaicWorkspaceController: NSObject,
         }
         let loaded = loadedTiles
         guard !loaded.isEmpty else { return }
+        playbackEpoch &+= 1
         for t in loaded {
             t.seek(to: 0, exact: true)
             t.individuallyPaused = false
@@ -1280,10 +1305,17 @@ final class MosaicWorkspaceController: NSObject,
         tileLoadEpochs[tileId, default: 0] &+= 1
     }
 
+    private func cancelPendingShuffle() {
+        shuffleEpoch &+= 1
+        pendingShuffleTask?.cancel()
+        pendingShuffleTask = nil
+    }
+
     private func cancelPendingImports(bumpEpoch: Bool) {
         if bumpEpoch {
             importEpoch &+= 1
         }
+        cancelPendingShuffle()
         let tasks = activeImportTasks.values
         activeImportTasks.removeAll()
         for task in tasks {
@@ -1306,12 +1338,24 @@ final class MosaicWorkspaceController: NSObject,
         showToast("Cleared all videos")
     }
 
-    func addToVideoPool(_ paths: [String]) {
+    @discardableResult
+    func addToVideoPool(_ paths: [String]) -> PoolAddResult {
         var existing = Set(videoPool)
-        for p in paths where videoPool.count < 2000 && existing.insert(p).inserted {
-            videoPool.append(p)
+        var added = 0
+        var duplicates = 0
+        var rejectedAtCap = 0
+        for p in paths {
+            if !existing.insert(p).inserted {
+                duplicates += 1
+            } else if videoPool.count < 2000 {
+                videoPool.append(p)
+                added += 1
+            } else {
+                rejectedAtCap += 1
+            }
         }
         updateToolbarHUD()
+        return PoolAddResult(added: added, duplicates: duplicates, rejectedAtCap: rejectedAtCap)
     }
 
     func shuffleFromPool() {
@@ -1319,42 +1363,66 @@ final class MosaicWorkspaceController: NSObject,
             openFilePicker(forTileId: nil, foldersOnly: true)
             return
         }
+        cancelPendingShuffle()
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
         let hasFFmpeg = FFmpegTranscoder.locateFFmpeg() != nil
+        let capturedPlaybackEpoch = playbackEpoch
         if videoPool.count > 40 && !isSmokeTest {
             let snapshotPool = videoPool
-            let capturedEpoch = importEpoch
-            let taskId = UUID()
+            let capturedImportEpoch = importEpoch
+            let capturedShuffleEpoch = shuffleEpoch
+            let targetLeaves = BSPTree.collectLeaves(rootNode)
+            let capturedLeafEpochs = Dictionary(uniqueKeysWithValues: targetLeaves.map { ($0, tileLoadEpochs[$0] ?? 0) })
             let task = Task.detached(priority: .userInitiated) { [weak self] in
                 let playablePool = snapshotPool.filter { path in
                     guard !Task.isCancelled else { return false }
                     return FileManager.default.fileExists(atPath: path) &&
-                        (!MediaFiles.requiresFFmpeg(path) || hasFFmpeg || FFmpegTranscoder.cachedPlayableURL(for: path) != nil)
+                        (!MediaFiles.requiresFFmpeg(path) || hasFFmpeg || FFmpegTranscoder.hasCachedPlayableFile(for: path))
                 }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.activeImportTasks.removeValue(forKey: taskId)
+                    if self.shuffleEpoch == capturedShuffleEpoch {
+                        self.pendingShuffleTask = nil
+                    }
                     guard !self.cleanedUp,
                           !Task.isCancelled,
-                          self.importEpoch == capturedEpoch else {
+                          self.importEpoch == capturedImportEpoch,
+                          self.shuffleEpoch == capturedShuffleEpoch else {
                         return
                     }
-                    self.applyShuffledPlayablePool(playablePool, hasFFmpeg: hasFFmpeg)
+                    let currentLeaves = BSPTree.collectLeaves(self.rootNode)
+                    guard currentLeaves == targetLeaves,
+                          currentLeaves.allSatisfy({ (self.tileLoadEpochs[$0] ?? 0) == capturedLeafEpochs[$0] }) else {
+                        return
+                    }
+                    self.applyShuffledPlayablePool(
+                        playablePool,
+                        hasFFmpeg: hasFFmpeg,
+                        capturedPlaybackEpoch: capturedPlaybackEpoch
+                    )
                 }
             }
-            activeImportTasks[taskId] = task
+            pendingShuffleTask = task
             return
         }
         let playablePool = videoPool.filter { path in
             FileManager.default.fileExists(atPath: path) &&
-            (!MediaFiles.requiresFFmpeg(path) || hasFFmpeg || FFmpegTranscoder.cachedPlayableURL(for: path) != nil)
+            (!MediaFiles.requiresFFmpeg(path) || hasFFmpeg || FFmpegTranscoder.hasCachedPlayableFile(for: path))
         }
-        applyShuffledPlayablePool(playablePool, hasFFmpeg: hasFFmpeg)
+        applyShuffledPlayablePool(
+            playablePool,
+            hasFFmpeg: hasFFmpeg,
+            capturedPlaybackEpoch: capturedPlaybackEpoch
+        )
     }
 
-    private func applyShuffledPlayablePool(_ playablePool: [String], hasFFmpeg: Bool) {
+    private func applyShuffledPlayablePool(
+        _ playablePool: [String],
+        hasFFmpeg: Bool,
+        capturedPlaybackEpoch: UInt64
+    ) {
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
@@ -1370,6 +1438,7 @@ final class MosaicWorkspaceController: NSObject,
         }
         let existingLoaded = loadedTiles
         let allExistingMuted = !existingLoaded.isEmpty && existingLoaded.allSatisfy { $0.muted }
+        let shouldStayPaused = (playbackEpoch != capturedPlaybackEpoch && !globalPlaying)
 
         let leaves = BSPTree.collectLeaves(rootNode)
         let shuffled = playablePool.shuffled()
@@ -1381,7 +1450,9 @@ final class MosaicWorkspaceController: NSObject,
                 tile.loadVideo(path: shuffled[i], muted: allExistingMuted ? true : (i > 0))
             }
         }
-        globalPlaying = true
+        if !shouldStayPaused {
+            globalPlaying = true
+        }
         updateAllPlayback()
         refreshHoverState()
         showToast("Shuffled \(count) video\(count == 1 ? "" : "s") from pool (\(playablePool.count) total)")
@@ -1389,24 +1460,64 @@ final class MosaicWorkspaceController: NSObject,
 
     // MARK: - Smart Multi-Video Loading & File Picker
 
+    nonisolated private static func classifyExpandedVideos(
+        _ expanded: [String],
+        hasFFmpeg: Bool,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> ClassifiedImportBatch {
+        guard !expanded.isEmpty else {
+            return ClassifiedImportBatch(allPaths: [], playableWithoutFFmpeg: [], missingFFmpegExts: [])
+        }
+        if hasFFmpeg {
+            return ClassifiedImportBatch(allPaths: expanded, playableWithoutFFmpeg: expanded, missingFFmpegExts: [])
+        }
+        var playable: [String] = []
+        var missingExts = Set<String>()
+        for path in expanded {
+            if shouldCancel?() == true {
+                return ClassifiedImportBatch(allPaths: [], playableWithoutFFmpeg: [], missingFFmpegExts: [])
+            }
+            if !MediaFiles.requiresFFmpeg(path) || FFmpegTranscoder.hasCachedPlayableFile(for: path) {
+                playable.append(path)
+            } else {
+                missingExts.insert(".\((path as NSString).pathExtension.lowercased())")
+            }
+        }
+        return ClassifiedImportBatch(
+            allPaths: expanded,
+            playableWithoutFFmpeg: playable,
+            missingFFmpegExts: missingExts.sorted()
+        )
+    }
+
     func distributeVideosFromUI(_ rawPaths: [String], targetTileId: String?) {
+        cancelPendingShuffle()
         if let tid = targetTileId {
             bumpTileLoadEpoch(tid)
         }
-        let hasDirectory = rawPaths.contains { path in
+        // Short-circuit bulk direct selections (> maxTiles) before any main-thread stat() calls
+        let isBulkSelection = rawPaths.count > AppConstants.maxTiles
+        let hasDirectory = !isBulkSelection && rawPaths.contains { path in
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
         }
-        if !hasDirectory || isSmokeTest {
+        if (!isBulkSelection && !hasDirectory) || isSmokeTest {
             distributeVideos(rawPaths, targetTileId: targetTileId)
             return
         }
         let capturedEpoch = importEpoch
+        let capturedPlaybackEpoch = playbackEpoch
         let capturedTargetEpoch = targetTileId.map { tileLoadEpochs[$0] ?? 0 }
+        let hasFFmpegAtDispatch = FFmpegTranscoder.locateFFmpeg() != nil
         let taskId = UUID()
-        showToast("Scanning folder…", duration: 1.5)
+        showToast(hasDirectory ? "Scanning folder…" : "Preparing videos…", duration: 1.5)
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             let expanded = MediaFiles.expandVideoPaths(rawPaths, shouldCancel: { Task.isCancelled })
+            let batch = MosaicWorkspaceController.classifyExpandedVideos(
+                expanded,
+                hasFFmpeg: hasFFmpegAtDispatch,
+                shouldCancel: { Task.isCancelled }
+            )
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.activeImportTasks.removeValue(forKey: taskId)
@@ -1421,28 +1532,35 @@ final class MosaicWorkspaceController: NSObject,
                         return
                     }
                 }
-                self.applyExpandedVideos(expanded, targetTileId: targetTileId)
+                self.applyClassifiedVideos(
+                    batch,
+                    targetTileId: targetTileId,
+                    capturedPlaybackEpoch: capturedPlaybackEpoch
+                )
             }
         }
         activeImportTasks[taskId] = task
     }
 
     func distributeVideos(_ rawPaths: [String], targetTileId: String?) {
+        cancelPendingShuffle()
         let allPaths = MediaFiles.expandVideoPaths(rawPaths)
-        applyExpandedVideos(allPaths, targetTileId: targetTileId)
+        let batch = Self.classifyExpandedVideos(allPaths, hasFFmpeg: FFmpegTranscoder.locateFFmpeg() != nil)
+        applyClassifiedVideos(batch, targetTileId: targetTileId, capturedPlaybackEpoch: playbackEpoch)
     }
 
-    private func applyExpandedVideos(_ allPaths: [String], targetTileId: String?) {
-        guard !allPaths.isEmpty else {
+    private func applyClassifiedVideos(
+        _ batch: ClassifiedImportBatch,
+        targetTileId: String?,
+        capturedPlaybackEpoch: UInt64
+    ) {
+        guard !batch.allPaths.isEmpty else {
             showToast("No supported videos found")
             return
         }
 
-        // Check if any selected files need optional external FFmpeg
-        let ffmpegNeeded = allPaths.filter { MediaFiles.requiresFFmpeg($0) && FFmpegTranscoder.cachedPlayableURL(for: $0) == nil }
-
-        if !ffmpegNeeded.isEmpty && FFmpegTranscoder.locateFFmpeg() == nil {
-            let exts = Array(Set(ffmpegNeeded.map { ".\(($0 as NSString).pathExtension.lowercased())" })).sorted().joined(separator: ", ")
+        if !batch.missingFFmpegExts.isEmpty && FFmpegTranscoder.locateFFmpeg() == nil {
+            let exts = batch.missingFFmpegExts.joined(separator: ", ")
             if !isSmokeTest {
                 let capturedEpoch = importEpoch
                 let capturedTargetEpoch = targetTileId.map { tileLoadEpochs[$0] ?? 0 }
@@ -1467,48 +1585,67 @@ final class MosaicWorkspaceController: NSObject,
                             return
                         }
                     }
-                    var resolvedPaths = allPaths
+                    let resolvedPaths: [String]
                     if newlyConfigured {
                         self.showToast("FFmpeg configured — loading videos…")
+                        resolvedPaths = batch.allPaths
                     } else {
-                        resolvedPaths = allPaths.filter { !MediaFiles.requiresFFmpeg($0) || FFmpegTranscoder.cachedPlayableURL(for: $0) != nil }
+                        resolvedPaths = batch.playableWithoutFFmpeg
                         if resolvedPaths.isEmpty {
                             self.showToast("Install optional FFmpeg to play \(exts)", duration: 3.0)
                             return
                         }
                     }
-                    self.commitExpandedVideos(resolvedPaths, targetTileId: targetTileId)
+                    self.commitExpandedVideos(
+                        resolvedPaths,
+                        targetTileId: targetTileId,
+                        capturedPlaybackEpoch: capturedPlaybackEpoch
+                    )
                 }
                 activeImportTasks[taskId] = task
                 return
             } else {
-                let filtered = allPaths.filter { !MediaFiles.requiresFFmpeg($0) || FFmpegTranscoder.cachedPlayableURL(for: $0) != nil }
-                if filtered.isEmpty { return }
-                commitExpandedVideos(filtered, targetTileId: targetTileId)
+                if batch.playableWithoutFFmpeg.isEmpty { return }
+                commitExpandedVideos(
+                    batch.playableWithoutFFmpeg,
+                    targetTileId: targetTileId,
+                    capturedPlaybackEpoch: capturedPlaybackEpoch
+                )
                 return
             }
         }
 
-        commitExpandedVideos(allPaths, targetTileId: targetTileId)
+        commitExpandedVideos(
+            batch.allPaths,
+            targetTileId: targetTileId,
+            capturedPlaybackEpoch: capturedPlaybackEpoch
+        )
     }
 
-    private func commitExpandedVideos(_ paths: [String], targetTileId: String?) {
+    private func commitExpandedVideos(
+        _ paths: [String],
+        targetTileId: String?,
+        capturedPlaybackEpoch: UInt64
+    ) {
         // Leave Focus mode when distributing multiple clips or targeting a different tile
         if let fid = focusedTileId, (paths.count > 1 || (targetTileId != nil && targetTileId != fid)) {
             exitFocusMode(announce: false)
         }
 
-        addToVideoPool(paths)
+        let poolRes = addToVideoPool(paths)
 
         let existingLoaded = loadedTiles
         let allExistingMuted = !existingLoaded.isEmpty && existingLoaded.allSatisfy { $0.muted }
         let hadAnyUnmuted = existingLoaded.contains { !$0.muted }
+        let shouldStayPaused = (playbackEpoch != capturedPlaybackEpoch && !globalPlaying)
 
         if paths.count == 1, let tid = targetTileId, let tile = tilesById[tid] {
             let keepMuted = tile.filePath != nil ? tile.muted : allExistingMuted
             bumpTileLoadEpoch(tid)
             tile.loadVideo(path: paths[0], muted: keepMuted)
-            globalPlaying = true
+            if !shouldStayPaused {
+                globalPlaying = true
+            }
             updateAllPlayback()
             refreshHoverState()
             return
@@ -1563,11 +1700,19 @@ final class MosaicWorkspaceController: NSObject,
         // Never silently overwrite already-occupied tiles when the grid cannot split further (e.g. small Floating Grid or max 16 tiles)
         if slots.isEmpty {
             updateToolbarHUD()
-            let suffix = paths.count == 1 ? "video" : "videos"
-            if totalTileCount >= AppConstants.maxTiles {
-                showToast("Grid is full (\(AppConstants.maxTiles) tiles) — added \(paths.count) \(suffix) to shuffle pool (\(videoPool.count) total)", duration: 3.0)
+            let gridLabel = totalTileCount >= AppConstants.maxTiles
+                ? "Grid is full (\(AppConstants.maxTiles) tiles)"
+                : "Grid is full at this size"
+            if poolRes.added > 0 && poolRes.rejectedAtCap == 0 {
+                let suffix = poolRes.added == 1 ? "video" : "videos"
+                showToast("\(gridLabel) — added \(poolRes.added) \(suffix) to shuffle pool (\(videoPool.count) total)", duration: 3.0)
+            } else if poolRes.added > 0 {
+                showToast("\(gridLabel) — added \(poolRes.added) to shuffle pool (2,000 limit reached; \(poolRes.rejectedAtCap) skipped)", duration: 3.2)
+            } else if poolRes.rejectedAtCap > 0 {
+                showToast("\(gridLabel) and shuffle pool is at its 2,000 limit — drop onto a tile to replace it", duration: 3.2)
             } else {
-                showToast("Grid is full at this size — added \(paths.count) \(suffix) to shuffle pool (\(videoPool.count) total)", duration: 3.0)
+                let subject = poolRes.duplicates == 1 ? "video is" : "videos are"
+                showToast("\(gridLabel) — \(subject) already in shuffle pool (\(videoPool.count) total)", duration: 3.0)
             }
             return
         }
@@ -1581,7 +1726,9 @@ final class MosaicWorkspaceController: NSObject,
             tile.loadVideo(path: paths[i], muted: shouldMute)
         }
 
-        globalPlaying = true
+        if !shouldStayPaused {
+            globalPlaying = true
+        }
         updateAllPlayback()
         refreshHoverState()
 
@@ -2214,6 +2361,7 @@ final class MosaicWorkspaceController: NSObject,
             if let big = findLargestTileId(), big != tileId { swapTiles(tileId, big) }
         case "resetSplits":   resetAllSplits()
         case "clear":
+            cancelPendingShuffle()
             bumpTileLoadEpoch(tileId)
             if focusedTileId == tileId {
                 exitFocusMode(announce: false)
@@ -3482,9 +3630,112 @@ final class MosaicWorkspaceController: NSObject,
             clearAllVideos()
             try? FileManager.default.removeItem(at: scanDir)
             checks["background_folder_scan_cancelled_by_clear_and_superseded_by_newer_drop"] = (clearCancelledScan && latestDropWon && normalScanLoaded)
+
+            // 22d-2. Pause pressed during background folder scan keeps existing and incoming clips paused
+            let pauseDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-pause-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: pauseDir, withIntermediateDirectories: true)
+            let incomingClip = pauseDir.appendingPathComponent("incoming.mp4").path
+            try? FileManager.default.copyItem(atPath: sampleClip, toPath: incomingClip)
+            for i in 0..<400 {
+                FileManager.default.createFile(atPath: pauseDir.appendingPathComponent("skip-\(i).txt").path, contents: nil)
+            }
+            applyPreset(.twoCol, announce: false)
+            clearAllVideos()
+            if let tid = BSPTree.collectLeaves(rootNode).first, let tile = tilesById[tid] {
+                distributeVideos([sampleClip], targetTileId: tid)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+                isSmokeTest = false
+                distributeVideosFromUI([pauseDir.path], targetTileId: nil)
+                isSmokeTest = true
+                toggleGlobalPlayPause()
+                let pausedImmediately = (!globalPlaying && (tile.player?.rate ?? -1) == 0)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+                let stayedPaused = (!globalPlaying && loadedTiles.count == 2 && loadedTiles.allSatisfy { ($0.player?.rate ?? -1) == 0 })
+                checks["pause_during_folder_scan_stays_paused"] = (pausedImmediately && stayedPaused)
+            } else {
+                checks["pause_during_folder_scan_stays_paused"] = false
+            }
+            clearAllVideos()
+            try? FileManager.default.removeItem(at: pauseDir)
+
+            // 22d-3. Async shuffle (>40 clips) never overrides newer drop or Pause All
+            let shuffleDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-shuf-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: shuffleDir, withIntermediateDirectories: true)
+            let pool41 = (1...41).map { shuffleDir.appendingPathComponent("s-\($0).mp4").path }
+            for path in pool41 {
+                try? FileManager.default.copyItem(atPath: sampleClip, toPath: path)
+            }
+            let outsideWinner = videoPaths.last ?? sampleClip
+            applyPreset(.twoCol, announce: false)
+            if let tid = BSPTree.collectLeaves(rootNode).first, let tile = tilesById[tid] {
+                // Replacement after 41-clip shuffle wins
+                clearAllVideos()
+                distributeVideos([pool41[0]], targetTileId: tid)
+                addToVideoPool(pool41)
+                isSmokeTest = false
+                shuffleFromPool()
+                isSmokeTest = true
+                distributeVideosFromUI([outsideWinner], targetTileId: tid)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+                let replaceWon41 = (tile.filePath == URL(fileURLWithPath: outsideWinner).standardizedFileURL.path)
+
+                // Pause after 41-clip shuffle stays paused
+                clearAllVideos()
+                distributeVideos([pool41[0]], targetTileId: tid)
+                addToVideoPool(pool41)
+                isSmokeTest = false
+                shuffleFromPool()
+                isSmokeTest = true
+                toggleGlobalPlayPause()
+                let pausedRightAway = !globalPlaying
+                RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+                let pauseStayed41 = (pausedRightAway && !globalPlaying && (tile.player?.rate ?? -1) == 0)
+
+                checks["async_shuffle_41_respects_newer_replacement_and_pause"] = (replaceWon41 && pauseStayed41)
+            } else {
+                checks["async_shuffle_41_respects_newer_replacement_and_pause"] = false
+            }
+
+            // 22d-4. Full grid with 2,000-entry pool or duplicate reports accurate toast without claiming addition
+            clearAllVideos()
+            applyPreset(.twoByTwo, announce: false)
+            enterFloatingGrid(animate: false)
+            mainWindow.setFrame(NSRect(x: 0, y: 0, width: 240, height: 150), display: false)
+            layoutAll()
+            distributeVideos(Array(pool41.prefix(4)), targetTileId: nil)
+            // Duplicate in full grid
+            distributeVideosFromUI([pool41[0]], targetTileId: nil)
+            let dupToastHonest = !toastHUD.message.lowercased().contains("added")
+            // 2,000-entry capped pool in full grid
+            let synthetic2000 = (1...2000).map { "/tmp/mosaicplay-cap-\($0).mp4" }
+            addToVideoPool(synthetic2000)
+            distributeVideosFromUI([outsideWinner], targetTileId: nil)
+            let capToastHonest = (!videoPool.contains(outsideWinner) && !toastHUD.message.lowercased().contains("added"))
+            checks["full_grid_capped_or_duplicate_pool_toast_accurate"] = (dupToastHonest && capToastHonest)
+            exitFloatingGrid(animate: false)
+            clearAllVideos()
+            try? FileManager.default.removeItem(at: shuffleDir)
         } else {
-            skipped.append("background_folder_scan_cancelled_by_clear_and_superseded_by_newer_drop")
+            skipped.append(contentsOf: [
+                "background_folder_scan_cancelled_by_clear_and_superseded_by_newer_drop",
+                "pause_during_folder_scan_stays_paused",
+                "async_shuffle_41_respects_newer_replacement_and_pause",
+                "full_grid_capped_or_duplicate_pool_toast_accurate"
+            ])
         }
+
+        // 22d-5. FFmpeg disk-space evaluator rejects measured 0 and <200 MiB, accepts >=200 MiB and unavailable nil/nil
+        let threshold = FFmpegTranscoder.minFreeDiskBytes
+        checks["ffmpeg_disk_space_handles_zero_boundary_and_nil"] = (
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: 0, basicBytes: 0) == false &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: 0, basicBytes: nil) == false &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: nil, basicBytes: 0) == false &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: threshold - 1, basicBytes: nil) == false &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: threshold, basicBytes: nil) == true &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: nil, basicBytes: Int(threshold - 1)) == false &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: nil, basicBytes: Int(threshold)) == true &&
+            FFmpegTranscoder.evaluateDiskSpace(importantBytes: nil, basicBytes: nil) == true
+        )
 
         // 22e. Restore 2 Columns before unplayable video check
         mainWindow.setFrame(normalFrameBefore, display: false)

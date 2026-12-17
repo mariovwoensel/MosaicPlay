@@ -31,7 +31,7 @@ fi
 APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.4." >&2
+  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.5." >&2
   exit 1
 fi
 
@@ -43,13 +43,21 @@ ZIP_NAME="MosaicPlay-${APP_VERSION}.zip"
 mkdir -p "$RELEASES_ROOT"
 STAGING_DIR="$(/usr/bin/mktemp -d "$RELEASES_ROOT/.staging.XXXXXX")"
 BACKUP_DIR=""
+RESTORE_FAILED=0
 cleanup() {
   rm -rf "$STAGING_DIR"
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
-    if [[ -e "$BACKUP_DIR/prev" && ! -e "$RELEASE_DIR" ]]; then
-      mv "$BACKUP_DIR/prev" "$RELEASE_DIR" || true
+    if [[ -e "$BACKUP_DIR/prev" ]]; then
+      if [[ ! -e "$RELEASE_DIR" ]] && (( RESTORE_FAILED == 0 )); then
+        if mv "$BACKUP_DIR/prev" "$RELEASE_DIR" 2>/dev/null; then
+          rm -rf "$BACKUP_DIR"
+        else
+          echo "ERROR: Previous release backup preserved at: $BACKUP_DIR/prev" >&2
+        fi
+      fi
+    else
+      rm -rf "$BACKUP_DIR"
     fi
-    rm -rf "$BACKUP_DIR"
   fi
 }
 trap cleanup EXIT
@@ -85,21 +93,39 @@ fi
 
 "$SPARKLE_BIN/sign_update" --account "$KEYCHAIN_ACCOUNT" --verify "$STAGED_ZIP" "$ED_SIG"
 
-# Publish staged release only after all signature and integrity checks succeed (with rollback on swap failure)
+# Publish staged release only after all signature and integrity checks succeed (with recoverable backup on double failure)
 if [[ -e "$RELEASE_DIR" ]]; then
   BACKUP_DIR="$(/usr/bin/mktemp -d "$RELEASES_ROOT/.backup.XXXXXX")"
   mv "$RELEASE_DIR" "$BACKUP_DIR/prev"
 fi
-if ! mv "$STAGING_DIR" "$RELEASE_DIR"; then
-  if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR/prev" ]]; then
-    mv "$BACKUP_DIR/prev" "$RELEASE_DIR" || true
+if mv "$STAGING_DIR" "$RELEASE_DIR"; then
+  if [[ -f "$RELEASE_DIR/$ZIP_NAME" && -f "$RELEASE_DIR/appcast.xml" ]]; then
+    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+      rm -rf "$BACKUP_DIR"
+      BACKUP_DIR=""
+    fi
+  else
+    echo "ERROR: Published release files missing after move." >&2
+    if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR/prev" ]]; then
+      echo "Previous release backup is preserved at: $BACKUP_DIR/prev" >&2
+    fi
+    RESTORE_FAILED=1
+    exit 1
   fi
+else
   echo "ERROR: Failed to publish staged release into $RELEASE_DIR" >&2
+  if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR/prev" ]]; then
+    if mv "$BACKUP_DIR/prev" "$RELEASE_DIR"; then
+      rm -rf "$BACKUP_DIR"
+      BACKUP_DIR=""
+      echo "Restored previous release at $RELEASE_DIR." >&2
+    else
+      RESTORE_FAILED=1
+      echo "ERROR: Could not restore previous release automatically." >&2
+      echo "Previous release backup is preserved at: $BACKUP_DIR/prev" >&2
+    fi
+  fi
   exit 1
-fi
-if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
-  rm -rf "$BACKUP_DIR"
-  BACKUP_DIR=""
 fi
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
 

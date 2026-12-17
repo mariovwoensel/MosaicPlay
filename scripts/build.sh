@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.4}"
+APP_VERSION="${1:-13.5}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.4." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.5." >&2
   exit 1
 fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
@@ -28,7 +28,25 @@ if [[ ! -d "$SPARKLE_FW" ]]; then
   exit 1
 fi
 
-trap 'rm -rf "$BUILD_DIR"' EXIT
+BACKUP_DIR=""
+RESTORE_FAILED=0
+cleanup() {
+  rm -rf "$BUILD_DIR"
+  if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+    if [[ -e "$BACKUP_DIR/MosaicPlay.app" ]]; then
+      if [[ ! -e "$APP_PATH" ]] && (( RESTORE_FAILED == 0 )); then
+        if mv "$BACKUP_DIR/MosaicPlay.app" "$APP_PATH" 2>/dev/null; then
+          rm -rf "$BACKUP_DIR"
+        else
+          echo "ERROR: Previous MosaicPlay.app backup preserved at: $BACKUP_DIR/MosaicPlay.app" >&2
+        fi
+      fi
+    else
+      rm -rf "$BACKUP_DIR"
+    fi
+  fi
+}
+trap cleanup EXIT
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$MODCACHE"
 
@@ -218,16 +236,37 @@ if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
   fi
 fi
 
-BACKUP_APP=""
 if [[ -e "$APP_PATH" ]]; then
-  BACKUP_APP="$BUILD_DIR/MosaicPlay.prev.app"
-  mv "$APP_PATH" "$BACKUP_APP"
+  BACKUP_DIR="$(/usr/bin/mktemp -d "$ROOT_DIR/.MosaicPlay.backup.XXXXXX")"
+  mv "$APP_PATH" "$BACKUP_DIR/MosaicPlay.app"
 fi
-if ! mv "$STAGE_APP" "$APP_PATH"; then
-  if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" ]]; then
-    mv "$BACKUP_APP" "$APP_PATH" || true
+if mv "$STAGE_APP" "$APP_PATH"; then
+  if [[ -d "$APP_PATH" && -x "$APP_PATH/Contents/MacOS/MosaicPlay" ]]; then
+    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+      rm -rf "$BACKUP_DIR"
+      BACKUP_DIR=""
+    fi
+  else
+    echo "ERROR: Built MosaicPlay.app missing after move." >&2
+    if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR/MosaicPlay.app" ]]; then
+      echo "Previous app backup is preserved at: $BACKUP_DIR/MosaicPlay.app" >&2
+    fi
+    RESTORE_FAILED=1
+    exit 1
   fi
+else
   echo "ERROR: Failed to move built app into $APP_PATH" >&2
+  if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR/MosaicPlay.app" ]]; then
+    if mv "$BACKUP_DIR/MosaicPlay.app" "$APP_PATH"; then
+      rm -rf "$BACKUP_DIR"
+      BACKUP_DIR=""
+      echo "Restored previous MosaicPlay.app successfully." >&2
+    else
+      RESTORE_FAILED=1
+      echo "ERROR: Could not restore previous MosaicPlay.app automatically." >&2
+      echo "Previous app backup is preserved at: $BACKUP_DIR/MosaicPlay.app" >&2
+    fi
+  fi
   exit 1
 fi
 echo "Done! Built: $APP_PATH (Version ${APP_VERSION}, Native Swift + SwiftUI + Sparkle 2, Apple Silicon arm64-only)"
