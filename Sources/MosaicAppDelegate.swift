@@ -52,13 +52,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        let movedAndRelaunching = MoveToApplicationsHelper.promptAndMoveIfNeeded(
-            appIcon: loadBundleAppIcon(),
-            startupPaths: pendingStartupPaths
-        ) { [weak self] in
-            self?.completeNormalStartup()
-        }
-        if movedAndRelaunching {
+        if MoveToApplicationsHelper.promptIfNeeded(appIcon: loadBundleAppIcon()) {
             return
         }
         completeNormalStartup()

@@ -839,12 +839,12 @@ final class VideoTileController: NSObject {
 
     // MARK: Video Loading & Playback (AVFoundation + Optional FFmpeg Fallback)
 
-    func loadVideo(path: String, muted: Bool) {
+    func loadVideo(path: String, muted: Bool, startPaused: Bool = false) {
         unloadVideo()
 
         self.filePath = path
         self.muted = muted
-        self.individuallyPaused = false
+        self.individuallyPaused = startPaused
         self.lastKnownDuration = 0
         self.zoom = 1.0
         self.panX = 0

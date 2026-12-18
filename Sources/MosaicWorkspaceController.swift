@@ -211,9 +211,12 @@ final class MosaicWorkspaceController: NSObject,
 
     // Background import & shuffle lifecycle guards
     private var importEpoch: UInt64 = 0
+    private var importSequence: UInt64 = 0
     private var shuffleEpoch: UInt64 = 0
     private var playbackEpoch: UInt64 = 0
     private var tileLoadEpochs: [String: UInt64] = [:]
+    private var tilePlaybackEpochs: [String: UInt64] = [:]
+    private var reservedTileRequests: [String: UInt64] = [:]
     private var activeImportTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingShuffleTask: Task<Void, Never>?
 
@@ -950,6 +953,8 @@ final class MosaicWorkspaceController: NSObject,
             tile.destroy()
             tilesById.removeValue(forKey: id)
             tileLoadEpochs.removeValue(forKey: id)
+            tilePlaybackEpochs.removeValue(forKey: id)
+            reservedTileRequests.removeValue(forKey: id)
             clearInteractionRefs(forTileId: id)
         }
 
@@ -1025,6 +1030,8 @@ final class MosaicWorkspaceController: NSObject,
         tile.destroy()
         tilesById.removeValue(forKey: tileId)
         tileLoadEpochs.removeValue(forKey: tileId)
+        tilePlaybackEpochs.removeValue(forKey: tileId)
+        reservedTileRequests.removeValue(forKey: tileId)
         clearInteractionRefs(forTileId: tileId)
 
         syncDividersWithTree()
@@ -1062,8 +1069,9 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleGlobalPlayPause() {
-        if let fid = focusedTileId, let focused = tilesById[fid], focused.player != nil {
+        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
             playbackEpoch &+= 1
+            tilePlaybackEpochs[fid, default: 0] &+= 1
             focused.individuallyPaused.toggle()
             if !focused.individuallyPaused {
                 globalPlaying = true
@@ -1088,7 +1096,10 @@ final class MosaicWorkspaceController: NSObject,
         } else {
             globalPlaying = true
             if loaded.allSatisfy({ $0.individuallyPaused }) {
-                for t in loaded { t.individuallyPaused = false }
+                for t in loaded {
+                    t.individuallyPaused = false
+                    tilePlaybackEpochs[t.id, default: 0] &+= 1
+                }
             }
         }
         updateAllPlayback()
@@ -1096,16 +1107,19 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleTilePlayPause(_ tileId: String) {
-        guard let tile = tilesById[tileId], tile.player != nil else { return }
+        guard let tile = tilesById[tileId], tile.filePath != nil else { return }
         playbackEpoch &+= 1
         if !globalPlaying {
             globalPlaying = true
             for t in tilesById.values where t.filePath != nil && t.id != tileId {
                 t.individuallyPaused = true
+                tilePlaybackEpochs[t.id, default: 0] &+= 1
             }
             tile.individuallyPaused = false
+            tilePlaybackEpochs[tileId, default: 0] &+= 1
         } else {
             tile.individuallyPaused.toggle()
+            tilePlaybackEpochs[tileId, default: 0] &+= 1
         }
         updateAllPlayback()
     }
@@ -1113,6 +1127,7 @@ final class MosaicWorkspaceController: NSObject,
     func restartAllVideos() {
         if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
             playbackEpoch &+= 1
+            tilePlaybackEpochs[fid, default: 0] &+= 1
             focused.seek(to: 0, exact: true)
             focused.individuallyPaused = false
             globalPlaying = true
@@ -1128,6 +1143,7 @@ final class MosaicWorkspaceController: NSObject,
         for t in loaded {
             t.seek(to: 0, exact: true)
             t.individuallyPaused = false
+            tilePlaybackEpochs[t.id, default: 0] &+= 1
         }
         globalPlaying = true
         updateAllPlayback()
@@ -1311,9 +1327,31 @@ final class MosaicWorkspaceController: NSObject,
         pendingShuffleTask = nil
     }
 
+    private func nextImportSequence() -> UInt64 {
+        importSequence &+= 1
+        return importSequence
+    }
+
+    private func releaseTileReservation(tileId: String, sequence: UInt64) {
+        if reservedTileRequests[tileId] == sequence {
+            reservedTileRequests.removeValue(forKey: tileId)
+        }
+    }
+
+    private func shouldStartTilePaused(
+        _ tileId: String,
+        capturedTilePlaybackEpochs: [String: UInt64]
+    ) -> Bool {
+        guard let tile = tilesById[tileId] else { return false }
+        let currentEpoch = tilePlaybackEpochs[tileId] ?? 0
+        let capturedEpoch = capturedTilePlaybackEpochs[tileId] ?? 0
+        return currentEpoch != capturedEpoch && tile.individuallyPaused
+    }
+
     private func cancelPendingImports(bumpEpoch: Bool) {
         if bumpEpoch {
             importEpoch &+= 1
+            reservedTileRequests.removeAll()
         }
         cancelPendingShuffle()
         let tasks = activeImportTasks.values
@@ -1369,11 +1407,12 @@ final class MosaicWorkspaceController: NSObject,
         }
         let hasFFmpeg = FFmpegTranscoder.locateFFmpeg() != nil
         let capturedPlaybackEpoch = playbackEpoch
+        let targetLeaves = BSPTree.collectLeaves(rootNode)
+        let capturedTilePlaybackEpochs = Dictionary(uniqueKeysWithValues: targetLeaves.map { ($0, tilePlaybackEpochs[$0] ?? 0) })
         if videoPool.count > 40 && !isSmokeTest {
             let snapshotPool = videoPool
             let capturedImportEpoch = importEpoch
             let capturedShuffleEpoch = shuffleEpoch
-            let targetLeaves = BSPTree.collectLeaves(rootNode)
             let capturedLeafEpochs = Dictionary(uniqueKeysWithValues: targetLeaves.map { ($0, tileLoadEpochs[$0] ?? 0) })
             let task = Task.detached(priority: .userInitiated) { [weak self] in
                 let playablePool = snapshotPool.filter { path in
@@ -1400,7 +1439,8 @@ final class MosaicWorkspaceController: NSObject,
                     self.applyShuffledPlayablePool(
                         playablePool,
                         hasFFmpeg: hasFFmpeg,
-                        capturedPlaybackEpoch: capturedPlaybackEpoch
+                        capturedPlaybackEpoch: capturedPlaybackEpoch,
+                        capturedTilePlaybackEpochs: capturedTilePlaybackEpochs
                     )
                 }
             }
@@ -1414,14 +1454,16 @@ final class MosaicWorkspaceController: NSObject,
         applyShuffledPlayablePool(
             playablePool,
             hasFFmpeg: hasFFmpeg,
-            capturedPlaybackEpoch: capturedPlaybackEpoch
+            capturedPlaybackEpoch: capturedPlaybackEpoch,
+            capturedTilePlaybackEpochs: capturedTilePlaybackEpochs
         )
     }
 
     private func applyShuffledPlayablePool(
         _ playablePool: [String],
         hasFFmpeg: Bool,
-        capturedPlaybackEpoch: UInt64
+        capturedPlaybackEpoch: UInt64,
+        capturedTilePlaybackEpochs: [String: UInt64]
     ) {
         if focusedTileId != nil {
             exitFocusMode(announce: false)
@@ -1446,8 +1488,13 @@ final class MosaicWorkspaceController: NSObject,
         for i in 0..<count {
             let lid = leaves[i]
             if let tile = tilesById[lid] {
+                let startPaused = shouldStartTilePaused(lid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
                 bumpTileLoadEpoch(lid)
-                tile.loadVideo(path: shuffled[i], muted: allExistingMuted ? true : (i > 0))
+                tile.loadVideo(
+                    path: shuffled[i],
+                    muted: allExistingMuted ? true : (i > 0),
+                    startPaused: startPaused
+                )
             }
         }
         if !shouldStayPaused {
@@ -1490,8 +1537,66 @@ final class MosaicWorkspaceController: NSObject,
         )
     }
 
+    private func expandGridBySplitting(needed: Int) -> [String] {
+        guard needed > 0, var root = rootNode else { return [] }
+        let W = canvasView?.bounds.width.rounded() ?? 0
+        let H = canvasView?.bounds.height.rounded() ?? 0
+        var workingRects = layoutLeafRects
+        var createdIds: [String] = []
+        let minSplitW: CGFloat = 160
+        let minSplitH: CGFloat = 120
+
+        var remaining = needed
+        while remaining > 0 {
+            let leaves = BSPTree.collectLeaves(root)
+            guard leaves.count < AppConstants.maxTiles else { break }
+            guard let bigId = leaves.max(by: { (workingRects[$0]?.area ?? 0) < (workingRects[$1]?.area ?? 0) }) ?? leaves.first else {
+                break
+            }
+            let r = workingRects[bigId]
+            let dir: SplitDirection = (r != nil && r!.w >= r!.h) ? .horizontal : .vertical
+            if let r {
+                if (dir == .horizontal && r.w < minSplitW) || (dir == .vertical && r.h < minSplitH) {
+                    break
+                }
+            }
+            let res = BSPTree.splitLeaf(in: root, targetId: bigId, direction: dir)
+            guard let newLeafId = res.newLeafId else { break }
+            root = res.root
+            _ = createTile(newLeafId)
+            createdIds.append(newLeafId)
+            remaining -= 1
+            if remaining > 0 && W > 0 && H > 0 {
+                var nextRects: [String: TopDownRect] = [:]
+                var ignoredDivs: [String: DividerLayoutInfo] = [:]
+                BSPTree.computeLayout(
+                    node: root,
+                    rect: TopDownRect(x: 0, y: 0, w: W, h: H),
+                    gapPx: gapPx,
+                    leafRects: &nextRects,
+                    dividerRects: &ignoredDivs
+                )
+                workingRects = nextRects
+            }
+        }
+
+        if !createdIds.isEmpty {
+            if focusedTileId != nil {
+                exitFocusMode(announce: false)
+            }
+            rootNode = root
+            activePreset = nil
+            syncDividersWithTree()
+            layoutAll()
+            for t in tilesById.values { t.updateControlsUI() }
+            updateToolbarHUD()
+        }
+        return createdIds
+    }
+
     func distributeVideosFromUI(_ rawPaths: [String], targetTileId: String?) {
         cancelPendingShuffle()
+        let reqSeq = nextImportSequence()
         if let tid = targetTileId {
             bumpTileLoadEpoch(tid)
         }
@@ -1502,11 +1607,27 @@ final class MosaicWorkspaceController: NSObject,
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
         }
         if (!isBulkSelection && !hasDirectory) || isSmokeTest {
-            distributeVideos(rawPaths, targetTileId: targetTileId)
+            if let tid = targetTileId {
+                reservedTileRequests.removeValue(forKey: tid)
+            }
+            let allPaths = MediaFiles.expandVideoPaths(rawPaths)
+            let batch = Self.classifyExpandedVideos(allPaths, hasFFmpeg: FFmpegTranscoder.locateFFmpeg() != nil)
+            let capturedTilePlayback = Dictionary(uniqueKeysWithValues: tilesById.keys.map { ($0, tilePlaybackEpochs[$0] ?? 0) })
+            applyClassifiedVideos(
+                batch,
+                targetTileId: targetTileId,
+                requestSequence: reqSeq,
+                capturedPlaybackEpoch: playbackEpoch,
+                capturedTilePlaybackEpochs: capturedTilePlayback
+            )
             return
+        }
+        if let tid = targetTileId {
+            reservedTileRequests[tid] = reqSeq
         }
         let capturedEpoch = importEpoch
         let capturedPlaybackEpoch = playbackEpoch
+        let capturedTilePlaybackEpochs = Dictionary(uniqueKeysWithValues: tilesById.keys.map { ($0, tilePlaybackEpochs[$0] ?? 0) })
         let capturedTargetEpoch = targetTileId.map { tileLoadEpochs[$0] ?? 0 }
         let hasFFmpegAtDispatch = FFmpegTranscoder.locateFFmpeg() != nil
         let taskId = UUID()
@@ -1524,18 +1645,24 @@ final class MosaicWorkspaceController: NSObject,
                 guard !self.cleanedUp,
                       !Task.isCancelled,
                       self.importEpoch == capturedEpoch else {
+                    if let tid = targetTileId {
+                        self.releaseTileReservation(tileId: tid, sequence: reqSeq)
+                    }
                     return
                 }
                 if let tid = targetTileId {
                     guard self.tilesById[tid] != nil,
                           self.tileLoadEpochs[tid] == capturedTargetEpoch else {
+                        self.releaseTileReservation(tileId: tid, sequence: reqSeq)
                         return
                     }
                 }
                 self.applyClassifiedVideos(
                     batch,
                     targetTileId: targetTileId,
-                    capturedPlaybackEpoch: capturedPlaybackEpoch
+                    requestSequence: reqSeq,
+                    capturedPlaybackEpoch: capturedPlaybackEpoch,
+                    capturedTilePlaybackEpochs: capturedTilePlaybackEpochs
                 )
             }
         }
@@ -1544,17 +1671,34 @@ final class MosaicWorkspaceController: NSObject,
 
     func distributeVideos(_ rawPaths: [String], targetTileId: String?) {
         cancelPendingShuffle()
+        let reqSeq = nextImportSequence()
+        if let tid = targetTileId {
+            bumpTileLoadEpoch(tid)
+            reservedTileRequests.removeValue(forKey: tid)
+        }
         let allPaths = MediaFiles.expandVideoPaths(rawPaths)
         let batch = Self.classifyExpandedVideos(allPaths, hasFFmpeg: FFmpegTranscoder.locateFFmpeg() != nil)
-        applyClassifiedVideos(batch, targetTileId: targetTileId, capturedPlaybackEpoch: playbackEpoch)
+        let capturedTilePlayback = Dictionary(uniqueKeysWithValues: tilesById.keys.map { ($0, tilePlaybackEpochs[$0] ?? 0) })
+        applyClassifiedVideos(
+            batch,
+            targetTileId: targetTileId,
+            requestSequence: reqSeq,
+            capturedPlaybackEpoch: playbackEpoch,
+            capturedTilePlaybackEpochs: capturedTilePlayback
+        )
     }
 
     private func applyClassifiedVideos(
         _ batch: ClassifiedImportBatch,
         targetTileId: String?,
-        capturedPlaybackEpoch: UInt64
+        requestSequence: UInt64,
+        capturedPlaybackEpoch: UInt64,
+        capturedTilePlaybackEpochs: [String: UInt64]
     ) {
         guard !batch.allPaths.isEmpty else {
+            if let tid = targetTileId {
+                releaseTileReservation(tileId: tid, sequence: requestSequence)
+            }
             showToast("No supported videos found")
             return
         }
@@ -1568,7 +1712,12 @@ final class MosaicWorkspaceController: NSObject,
                 let icon = appDelegate?.loadBundleAppIcon()
                 let task = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    defer { self.activeImportTasks.removeValue(forKey: taskId) }
+                    defer {
+                        self.activeImportTasks.removeValue(forKey: taskId)
+                        if let tid = targetTileId {
+                            self.releaseTileReservation(tileId: tid, sequence: requestSequence)
+                        }
+                    }
                     self.modalOpen = true
                     self.setCursorHidden(false)
                     let newlyConfigured = await FFmpegDialog.showAsync(missingFormatHint: exts, appIcon: icon)
@@ -1599,33 +1748,47 @@ final class MosaicWorkspaceController: NSObject,
                     self.commitExpandedVideos(
                         resolvedPaths,
                         targetTileId: targetTileId,
-                        capturedPlaybackEpoch: capturedPlaybackEpoch
+                        requestSequence: requestSequence,
+                        capturedPlaybackEpoch: capturedPlaybackEpoch,
+                        capturedTilePlaybackEpochs: capturedTilePlaybackEpochs
                     )
                 }
                 activeImportTasks[taskId] = task
                 return
             } else {
+                if let tid = targetTileId {
+                    releaseTileReservation(tileId: tid, sequence: requestSequence)
+                }
                 if batch.playableWithoutFFmpeg.isEmpty { return }
                 commitExpandedVideos(
                     batch.playableWithoutFFmpeg,
                     targetTileId: targetTileId,
-                    capturedPlaybackEpoch: capturedPlaybackEpoch
+                    requestSequence: requestSequence,
+                    capturedPlaybackEpoch: capturedPlaybackEpoch,
+                    capturedTilePlaybackEpochs: capturedTilePlaybackEpochs
                 )
                 return
             }
         }
 
+        if let tid = targetTileId {
+            releaseTileReservation(tileId: tid, sequence: requestSequence)
+        }
         commitExpandedVideos(
             batch.allPaths,
             targetTileId: targetTileId,
-            capturedPlaybackEpoch: capturedPlaybackEpoch
+            requestSequence: requestSequence,
+            capturedPlaybackEpoch: capturedPlaybackEpoch,
+            capturedTilePlaybackEpochs: capturedTilePlaybackEpochs
         )
     }
 
     private func commitExpandedVideos(
         _ paths: [String],
         targetTileId: String?,
-        capturedPlaybackEpoch: UInt64
+        requestSequence: UInt64,
+        capturedPlaybackEpoch: UInt64,
+        capturedTilePlaybackEpochs: [String: UInt64]
     ) {
         // Leave Focus mode when distributing multiple clips or targeting a different tile
         if let fid = focusedTileId, (paths.count > 1 || (targetTileId != nil && targetTileId != fid)) {
@@ -1641,8 +1804,9 @@ final class MosaicWorkspaceController: NSObject,
 
         if paths.count == 1, let tid = targetTileId, let tile = tilesById[tid] {
             let keepMuted = tile.filePath != nil ? tile.muted : allExistingMuted
+            let startPaused = shouldStartTilePaused(tid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
             bumpTileLoadEpoch(tid)
-            tile.loadVideo(path: paths[0], muted: keepMuted)
+            tile.loadVideo(path: paths[0], muted: keepMuted, startPaused: startPaused)
             if !shouldStayPaused {
                 globalPlaying = true
             }
@@ -1662,6 +1826,12 @@ final class MosaicWorkspaceController: NSObject,
         var emptyLeaves: [String] = []
         for id in leaves where !used.contains(id) {
             if tilesById[id]?.filePath == nil {
+                // Skip tiles reserved by a newer pending targeted import so older bulk imports never displace them
+                if targetTileId == nil,
+                   let reservedSeq = reservedTileRequests[id],
+                   reservedSeq > requestSequence {
+                    continue
+                }
                 emptyLeaves.append(id)
             }
         }
@@ -1686,15 +1856,13 @@ final class MosaicWorkspaceController: NSObject,
             used.insert(id)
         }
 
-        var needed = min(paths.count, AppConstants.maxTiles) - slots.count
-        while needed > 0 && BSPTree.collectLeaves(rootNode).count < AppConstants.maxTiles {
-            guard let bigId = findLargestTileId() ?? BSPTree.collectLeaves(rootNode).first else { break }
-            let r = layoutLeafRects[bigId]
-            let dir: SplitDirection = (r != nil && r!.w >= r!.h) ? .horizontal : .vertical
-            guard let created = splitTile(bigId, direction: dir) else { break }
-            slots.append(created.id)
-            used.insert(created.id)
-            needed -= 1
+        let needed = min(paths.count, AppConstants.maxTiles) - slots.count
+        if needed > 0 {
+            let createdIds = expandGridBySplitting(needed: needed)
+            for cid in createdIds {
+                slots.append(cid)
+                used.insert(cid)
+            }
         }
 
         // Never silently overwrite already-occupied tiles when the grid cannot split further (e.g. small Floating Grid or max 16 tiles)
@@ -1722,8 +1890,9 @@ final class MosaicWorkspaceController: NSObject,
             let sid = slots[i]
             guard let tile = tilesById[sid] else { continue }
             let shouldMute = allExistingMuted ? true : ((paths.count > 1) ? (hadAnyUnmuted || i > 0) : false)
+            let startPaused = shouldStartTilePaused(sid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
             bumpTileLoadEpoch(sid)
-            tile.loadVideo(path: paths[i], muted: shouldMute)
+            tile.loadVideo(path: paths[i], muted: shouldMute, startPaused: startPaused)
         }
 
         if !shouldStayPaused {
@@ -1733,7 +1902,17 @@ final class MosaicWorkspaceController: NSObject,
         refreshHoverState()
 
         if paths.count > loadCount {
-            showToast("Loaded \(loadCount) of \(paths.count) videos (press N to shuffle rest • M for all audio)", duration: 3.2)
+            let unshown = paths.dropFirst(loadCount)
+            let poolSet = Set(videoPool)
+            let availableInPool = unshown.filter { poolSet.contains($0) }.count
+            let unavailable = unshown.count - availableInPool
+            if unavailable == 0 {
+                showToast("Loaded \(loadCount) of \(paths.count) videos (press N to shuffle rest • M for all audio)", duration: 3.2)
+            } else if availableInPool == 0 {
+                showToast("Loaded \(loadCount) of \(paths.count) videos — shuffle pool is at its 2,000 limit; drop onto a tile to replace it", duration: 3.2)
+            } else {
+                showToast("Loaded \(loadCount) of \(paths.count) videos (\(availableInPool) in shuffle pool; \(unavailable) skipped at 2,000 limit)", duration: 3.2)
+            }
         } else if loadCount > 1 && !hadAnyUnmuted && !allExistingMuted {
             showToast("Playing \(loadCount) videos • Tile 1 audio active (M to unmute all)", duration: 2.8)
         } else {
@@ -2340,6 +2519,8 @@ final class MosaicWorkspaceController: NSObject,
         case "playpause":     toggleTilePlayPause(tileId)
         case "restart":
             if let t = tilesById[tileId] {
+                playbackEpoch &+= 1
+                tilePlaybackEpochs[tileId, default: 0] &+= 1
                 t.seek(to: 0, exact: true)
                 t.individuallyPaused = false
                 updateAllPlayback()
@@ -3714,13 +3895,87 @@ final class MosaicWorkspaceController: NSObject,
             checks["full_grid_capped_or_duplicate_pool_toast_accurate"] = (dupToastHonest && capToastHonest)
             exitFloatingGrid(animate: false)
             clearAllVideos()
+
+            // 22d-4b. Targeted folder drop after 17-file bulk selection wins (tile reservation), per-tile Pause survives 41-clip shuffle & Focus import, and partial load at 2,000 cap does not promise shuffle rest
+            let targetDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-target-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let chosenClip = targetDir.appendingPathComponent("chosen.mp4").path
+            try? FileManager.default.copyItem(atPath: sampleClip, toPath: chosenClip)
+            for i in 0..<400 {
+                FileManager.default.createFile(atPath: targetDir.appendingPathComponent("pad-\(i).txt").path, contents: nil)
+            }
+            applyPreset(.twoByTwo, announce: false)
+            enterFloatingGrid(animate: false)
+            mainWindow.setFrame(NSRect(x: 0, y: 0, width: 240, height: 150), display: false)
+            layoutAll()
+            if let tid = BSPTree.collectLeaves(rootNode).first, let tile = tilesById[tid] {
+                // 17-file bulk selection followed by targeted folder drop onto tid
+                clearAllVideos()
+                isSmokeTest = false
+                distributeVideosFromUI(Array(pool41.prefix(17)), targetTileId: nil)
+                distributeVideosFromUI([targetDir.path], targetTileId: tid)
+                isSmokeTest = true
+                RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+                let targetedAfterBulkOk = (tile.filePath == URL(fileURLWithPath: chosenClip).standardizedFileURL.path && videoPool.contains(chosenClip) && videoPool.count == 18)
+
+                // Pause single tile after 41-clip shuffle stays paused
+                clearAllVideos()
+                distributeVideos(Array(pool41.prefix(4)), targetTileId: nil)
+                addToVideoPool(pool41)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+                isSmokeTest = false
+                shuffleFromPool()
+                isSmokeTest = true
+                toggleTilePlayPause(tid)
+                let tilePausedPre = (tile.individuallyPaused && (tile.player?.rate ?? -1) == 0)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+                let singleTilePauseStayed = (tilePausedPre && tile.individuallyPaused && (tile.player?.rate ?? -1) == 0)
+
+                // Pause focused tile during targeted folder import stays paused
+                clearAllVideos()
+                distributeVideos([pool41[0]], targetTileId: tid)
+                toggleFocusTile(tid)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+                isSmokeTest = false
+                distributeVideosFromUI([targetDir.path], targetTileId: tid)
+                isSmokeTest = true
+                toggleGlobalPlayPause()
+                let focusPausedPre = (tile.individuallyPaused && (tile.player?.rate ?? -1) == 0)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+                let focusPauseStayed = (focusPausedPre && focusedTileId == tid && tile.filePath == URL(fileURLWithPath: chosenClip).standardizedFileURL.path && (tile.player?.rate ?? -1) == 0)
+
+                // Partial load with 1 empty slot and 2,000-entry pool never claims "shuffle rest"
+                clearAllVideos()
+                distributeVideos(Array(pool41.prefix(3)), targetTileId: nil)
+                addToVideoPool((1...2000).map { "/tmp/mosaicplay-partialcap-\($0).mp4" })
+                let extraA = targetDir.appendingPathComponent("extraA.mp4").path
+                let extraB = targetDir.appendingPathComponent("extraB.mp4").path
+                try? FileManager.default.copyItem(atPath: sampleClip, toPath: extraA)
+                try? FileManager.default.copyItem(atPath: sampleClip, toPath: extraB)
+                distributeVideosFromUI([extraA, extraB], targetTileId: nil)
+                let partialCapHonest = (!videoPool.contains(extraB) && !toastHUD.message.lowercased().contains("shuffle rest"))
+
+                checks["targeted_folder_wins_over_bulk_17_selection"] = targetedAfterBulkOk
+                checks["per_tile_pause_survives_41_shuffle_and_focus_import"] = (singleTilePauseStayed && focusPauseStayed)
+                checks["partial_load_at_2000_cap_toast_honest"] = partialCapHonest
+            } else {
+                checks["targeted_folder_wins_over_bulk_17_selection"] = false
+                checks["per_tile_pause_survives_41_shuffle_and_focus_import"] = false
+                checks["partial_load_at_2000_cap_toast_honest"] = false
+            }
+            exitFloatingGrid(animate: false)
+            clearAllVideos()
+            try? FileManager.default.removeItem(at: targetDir)
             try? FileManager.default.removeItem(at: shuffleDir)
         } else {
             skipped.append(contentsOf: [
                 "background_folder_scan_cancelled_by_clear_and_superseded_by_newer_drop",
                 "pause_during_folder_scan_stays_paused",
                 "async_shuffle_41_respects_newer_replacement_and_pause",
-                "full_grid_capped_or_duplicate_pool_toast_accurate"
+                "full_grid_capped_or_duplicate_pool_toast_accurate",
+                "targeted_folder_wins_over_bulk_17_selection",
+                "per_tile_pause_survives_41_shuffle_and_focus_import",
+                "partial_load_at_2000_cap_toast_honest"
             ])
         }
 
