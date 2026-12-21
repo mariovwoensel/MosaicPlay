@@ -79,8 +79,13 @@ enum MoveToApplicationsHelper {
             ) else { continue }
             for item in items {
                 let lower = item.lastPathComponent.lowercased()
-                guard lower.hasSuffix(".app"),
-                      lower == "\(canonicalPrefix).app" || lower.hasPrefix("\(canonicalPrefix) ") else {
+                guard lower.hasSuffix(".app") else { continue }
+                let matchesBundleId = (Bundle(url: item)?.bundleIdentifier == AppConstants.bundleIdentifier)
+                let matchesName = lower == "\(canonicalPrefix).app"
+                    || lower.hasPrefix("\(canonicalPrefix) ")
+                    || lower.hasPrefix("\(canonicalPrefix)-")
+                    || lower.hasPrefix("\(canonicalPrefix)_")
+                guard matchesBundleId || matchesName else {
                     continue
                 }
                 let mdate = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast

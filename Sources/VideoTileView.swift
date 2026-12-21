@@ -417,11 +417,36 @@ final class MosaicTileView: NSView {
         }
     }
 
+    func cancelActiveInteractions() {
+        guard let ctrl = controller, let delegate = ctrl.delegate else {
+            swapDrag = nil
+            panDrag = nil
+            return
+        }
+        if let swap = swapDrag {
+            swapDrag = nil
+            if let targetId = swap.targetTileId {
+                delegate.tileController(for: targetId)?.setDropHighlight(visible: false)
+            }
+        }
+        if let pan = panDrag {
+            panDrag = nil
+            if pan.dragged {
+                NSCursor.arrow.set()
+                delegate.tileDidEndPan(ctrl.id)
+            }
+        }
+        if delegate.scrubbingTileId == ctrl.id {
+            delegate.scrubbingTileId = nil
+            ctrl.updateScrubVisual()
+            delegate.tileDidUpdateScrubState()
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
         guard let ctrl = controller, let delegate = ctrl.delegate else { return }
         if !ctrl.loadingOverlay.isHidden {
-            swapDrag = nil
-            panDrag = nil
+            cancelActiveInteractions()
             return
         }
 
@@ -1087,6 +1112,7 @@ final class VideoTileController: NSObject {
         transcodeTask = nil
         metadataTask?.cancel()
         metadataTask = nil
+        view.cancelActiveInteractions()
         setLoadingVisible(false)
         releasePlayerObjectsOnly()
 
@@ -1096,6 +1122,8 @@ final class VideoTileController: NSObject {
         zoom = 1.0
         panX = 0
         panY = 0
+        fitMode = nil
+        rate = delegate?.globalRate ?? 1.0
         individuallyPaused = false
         lastKnownDuration = 0
         emptyOverlay.isHidden = false

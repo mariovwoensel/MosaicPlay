@@ -675,6 +675,10 @@ private struct LayoutReorderDropDelegate: DropDelegate {
 
     func dropEntered(info: DropInfo) {
         MainActor.assumeIsolated {
+            if NSEvent.pressedMouseButtons == 0 {
+                model.draggedPreset = nil
+                return
+            }
             guard let source = model.draggedPreset, source != targetPreset else { return }
             withAnimation(.easeInOut(duration: 0.14)) {
                 model.move(preset: source, to: targetPreset)
@@ -691,6 +695,21 @@ private struct LayoutReorderDropDelegate: DropDelegate {
             model.draggedPreset = nil
         }
         return true
+    }
+}
+
+private struct ClearLayoutDragDropDelegate: DropDelegate {
+    let model: LayoutOrderModel
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .cancel)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        MainActor.assumeIsolated {
+            model.draggedPreset = nil
+        }
+        return false
     }
 }
 
@@ -771,6 +790,7 @@ struct CustomizeLayoutsView: View {
         }
         .frame(width: 540)
         .background(.ultraThinMaterial)
+        .onDrop(of: [.plainText], delegate: ClearLayoutDragDropDelegate(model: model))
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
     }

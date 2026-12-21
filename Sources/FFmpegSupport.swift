@@ -95,6 +95,12 @@ final class FFmpegProcessBox: @unchecked Sendable {
         return true
     }
 
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     func cancel() {
         lock.lock()
         cancelled = true
@@ -197,6 +203,10 @@ actor FFmpegConcurrencyLimiter {
         let waiterId = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: FFmpegError.cancelled)
+                    return
+                }
                 waiters.append((waiterId, cont))
             }
         } onCancel: {
@@ -844,7 +854,7 @@ enum FFmpegTranscoder {
                             continuation.resume(throwing: FFmpegError.conversionFailed("Not enough free disk space to continue conversion."))
                         } else if timedOutFlag.isTimedOut {
                             continuation.resume(throwing: FFmpegError.conversionFailed("FFmpeg conversion timed out."))
-                        } else if Task.isCancelled {
+                        } else if box.isCancelled {
                             continuation.resume(throwing: FFmpegError.cancelled)
                         } else {
                             continuation.resume(returning: (proc.terminationStatus == 0, errText))
@@ -899,9 +909,15 @@ enum FFmpegTranscoder {
 
 @MainActor
 enum FFmpegDialog {
+    private static var isPresenting: Bool = false
+
     /// Shows FFmpeg installation status, setup instructions, binary picker, and cache controls.
     /// Probes FFmpeg version off the main thread with a bounded timeout before presenting the dialog.
     static func showAsync(missingFormatHint: String? = nil, appIcon: NSImage?) async -> Bool {
+        guard !isPresenting else { return false }
+        isPresenting = true
+        defer { isPresenting = false }
+
         let detectedPath = FFmpegTranscoder.locateFFmpeg()
         var versionLine: String? = nil
         if let ffmpegPath = detectedPath {

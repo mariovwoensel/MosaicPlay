@@ -4,8 +4,9 @@ import Sparkle
 import SwiftUI
 
 @MainActor
-final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     var workspaces: [MosaicWorkspaceController] = []
+    weak var lastActiveWorkspace: MosaicWorkspaceController?
     let layoutOrderModel: LayoutOrderModel
     var updaterController: SPUStandardUpdaterController?
     var aboutWindow: NSWindow?
@@ -23,6 +24,10 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         }
     }
 
+    func workspaceDidBecomeActive(_ ws: MosaicWorkspaceController) {
+        lastActiveWorkspace = ws
+    }
+
     var activeWorkspace: MosaicWorkspaceController? {
         if let keyWin = NSApp.keyWindow,
            let match = workspaces.first(where: { $0.mainWindow === keyWin }) {
@@ -31,6 +36,9 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         if let mainWin = NSApp.mainWindow,
            let match = workspaces.first(where: { $0.mainWindow === mainWin }) {
             return match
+        }
+        if let last = lastActiveWorkspace, workspaces.contains(where: { $0 === last }) {
+            return last
         }
         return workspaces.last
     }
@@ -78,11 +86,25 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
             ws.distributeVideosFromUI(paths, targetTileId: nil)
             NSApp.activate(ignoringOtherApps: true)
             ws.mainWindow?.makeKeyAndOrderFront(nil)
-        } else if !workspaces.isEmpty {
-            pendingStartupPaths.append(contentsOf: paths)
+        } else if normalStartupCompleted {
+            let ws = openNewWindow(withPaths: paths, activate: true)
+            NSApp.activate(ignoringOtherApps: true)
+            ws.mainWindow?.makeKeyAndOrderFront(nil)
         } else {
             pendingStartupPaths.append(contentsOf: paths)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            if let ws = activeWorkspace ?? workspaces.first, let win = ws.mainWindow {
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+            } else if normalStartupCompleted && !isSmokeTest {
+                _ = openNewWindow(withPaths: [], activate: true)
+            }
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -101,7 +123,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
     @discardableResult
     func openNewWindow(withPaths paths: [String] = [], activate: Bool = true) -> MosaicWorkspaceController {
         let isAdditional = !workspaces.isEmpty
-        let cascadeSource = isAdditional ? activeWorkspace?.mainWindow : nil
+        let cascadeSource = isAdditional ? activeWorkspace : nil
 
         let ws = MosaicWorkspaceController(
             appDelegate: self,
@@ -113,6 +135,9 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
             ws.startUITimer()
         }
         workspaces.append(ws)
+        if activate {
+            lastActiveWorkspace = ws
+        }
         updateWindowTitles()
 
         if activate && !isSmokeTest {
@@ -128,6 +153,9 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         let wasLast = (workspaces.count <= 1)
         ws.cleanupResources(saveWindowPrefs: wasLast)
         workspaces.removeAll { $0 === ws }
+        if lastActiveWorkspace === ws {
+            lastActiveWorkspace = workspaces.last
+        }
         updateWindowTitles()
 
         // Quit when the last remaining MosaicPlay workspace window is closed
@@ -348,8 +376,9 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         ws.wakeHUD()
         ws.modalOpen = true
         ws.setCursorHidden(false)
-        Task { @MainActor in
+        Task { @MainActor [weak ws] in
             let configured = await FFmpegDialog.showAsync(missingFormatHint: nil, appIcon: icon)
+            guard let ws, !ws.cleanedUp else { return }
             ws.modalOpen = false
             ws.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
             if configured {
@@ -535,6 +564,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
             defer: false
         )
         win.title = "Customize Layouts"
+        win.delegate = self
         win.appearance = NSAppearance(named: .vibrantDark)
         win.isReleasedWhenClosed = false
         win.standardWindowButton(.miniaturizeButton)?.isHidden = true
@@ -545,6 +575,20 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValida
         customizeLayoutsWindow = win
         if !isSmokeTest {
             win.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    // MARK: - NSWindowDelegate (Auxiliary Windows)
+
+    func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === customizeLayoutsWindow {
+            layoutOrderModel.draggedPreset = nil
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === customizeLayoutsWindow {
+            layoutOrderModel.draggedPreset = nil
         }
     }
 }

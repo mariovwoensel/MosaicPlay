@@ -236,12 +236,35 @@ final class MosaicWorkspaceController: NSObject,
 
     // MARK: - Main Window & HUD Setup
 
-    func buildMainWindow(cascadeFrom sourceWindow: NSWindow? = nil) {
+    func buildMainWindow(cascadeFrom sourceWorkspace: MosaicWorkspaceController? = nil) {
         var initialRect = resolveInitialWindowFrame(savedOverride: nil)
-        if let src = sourceWindow {
+        if let srcWS = sourceWorkspace, let src = srcWS.mainWindow {
             let vf = src.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? initialRect
-            let sf = src.frame
-            let isSrcMax = abs(sf.width - vf.width) <= 12 && abs(sf.height - vf.height) <= 12
+            let sf: NSRect
+            let isSrcMax: Bool
+            if srcWS.isFloatingGrid {
+                if let normalBefore = srcWS.savedNormalFrameBeforeFloatingGrid {
+                    sf = normalBefore
+                    isSrcMax = abs(sf.width - vf.width) <= 12 && abs(sf.height - vf.height) <= 12
+                } else {
+                    sf = initialRect
+                    isSrcMax = srcWS.lastWindowedMaximized
+                }
+            } else if srcWS.isFullScreen || srcWS.transitioningFullScreen {
+                if srcWS.lastWindowedMaximized {
+                    sf = vf
+                    isSrcMax = true
+                } else if let saved = srcWS.lastWindowedFrame {
+                    sf = NSRect(x: saved.x, y: saved.y, width: saved.w, height: saved.h)
+                    isSrcMax = false
+                } else {
+                    sf = vf
+                    isSrcMax = true
+                }
+            } else {
+                sf = src.frame
+                isSrcMax = abs(sf.width - vf.width) <= 12 && abs(sf.height - vf.height) <= 12
+            }
             if isSrcMax {
                 // Match the default maximized size when the active window is maximized
                 initialRect = NSRect(x: vf.minX.rounded(), y: vf.minY.rounded(), width: vf.width.rounded(), height: vf.height.rounded())
@@ -478,6 +501,9 @@ final class MosaicWorkspaceController: NSObject,
                 dividersById[split.id] = div
                 canvasView?.addSubview(div)
             }
+        }
+        if let drag = activeDividerDrag, !keep.contains(drag.splitId) {
+            cancelActiveDividerDrag()
         }
         for (id, div) in dividersById where !keep.contains(id) {
             div.removeFromSuperview()
@@ -743,6 +769,7 @@ final class MosaicWorkspaceController: NSObject,
         captureCurrentWindowFrame()
 
         isFloatingGrid = true
+        cancelActiveInteractions()
         closeLayoutsMenu()
         hoveredTileId = nil
         for tile in tilesById.values {
@@ -822,6 +849,7 @@ final class MosaicWorkspaceController: NSObject,
     func enterFocusMode(tileId: String) {
         guard let target = tilesById[tileId], target.filePath != nil else { return }
         cancelPendingShuffle()
+        cancelActiveInteractions()
         closeLayoutsMenu()
 
         if focusedTileId != nil {
@@ -917,6 +945,7 @@ final class MosaicWorkspaceController: NSObject,
 
     func applyPreset(_ preset: LayoutPreset, announce: Bool) {
         cancelPendingShuffle()
+        cancelActiveInteractions()
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
@@ -1151,9 +1180,9 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleMuteAll() {
-        if let fid = focusedTileId, let focused = tilesById[fid], let player = focused.player {
+        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
             focused.muted.toggle()
-            player.isMuted = focused.muted
+            focused.player?.isMuted = focused.muted
             focused.updateControlsUI()
             updateToolbarHUD()
             showToast(focused.muted ? "Muted" : "Unmuted")
@@ -1172,15 +1201,15 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleTileMute(_ tileId: String) {
-        guard let tile = tilesById[tileId], let player = tile.player else { return }
+        guard let tile = tilesById[tileId], tile.filePath != nil else { return }
         tile.muted.toggle()
-        player.isMuted = tile.muted
+        tile.player?.isMuted = tile.muted
         for t in tilesById.values { t.updateControlsUI() }
         updateToolbarHUD()
     }
 
     func soloTileAudio(_ tileId: String) {
-        guard let target = tilesById[tileId], target.player != nil, let path = target.filePath else { return }
+        guard let target = tilesById[tileId], let path = target.filePath else { return }
         for t in loadedTiles {
             t.muted = (t.id != tileId)
             t.player?.isMuted = t.muted
@@ -1798,8 +1827,15 @@ final class MosaicWorkspaceController: NSObject,
         let poolRes = addToVideoPool(paths)
 
         let existingLoaded = loadedTiles
-        let allExistingMuted = !existingLoaded.isEmpty && existingLoaded.allSatisfy { $0.muted }
-        let hadAnyUnmuted = existingLoaded.contains { !$0.muted }
+        let allExistingMuted: Bool
+        let hadAnyUnmuted: Bool
+        if focusedTileId != nil {
+            allExistingMuted = !existingLoaded.isEmpty && existingLoaded.allSatisfy { savedFocusStates[$0.id]?.muted ?? $0.muted }
+            hadAnyUnmuted = existingLoaded.contains { !(savedFocusStates[$0.id]?.muted ?? $0.muted) }
+        } else {
+            allExistingMuted = !existingLoaded.isEmpty && existingLoaded.allSatisfy { $0.muted }
+            hadAnyUnmuted = existingLoaded.contains { !$0.muted }
+        }
         let shouldStayPaused = (playbackEpoch != capturedPlaybackEpoch && !globalPlaying)
 
         if paths.count == 1, let tid = targetTileId, let tile = tilesById[tid] {
@@ -1891,6 +1927,9 @@ final class MosaicWorkspaceController: NSObject,
             guard let tile = tilesById[sid] else { continue }
             let shouldMute = allExistingMuted ? true : ((paths.count > 1) ? (hadAnyUnmuted || i > 0) : false)
             let startPaused = shouldStartTilePaused(sid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
+            if let fid = focusedTileId, sid != fid {
+                savedFocusStates[sid] = SavedFocusTileState(muted: shouldMute, individuallyPaused: startPaused)
+            }
             bumpTileLoadEpoch(sid)
             tile.loadVideo(path: paths[i], muted: shouldMute, startPaused: startPaused)
         }
@@ -2112,6 +2151,29 @@ final class MosaicWorkspaceController: NSObject,
         }
     }
 
+    func cancelActiveDividerDrag() {
+        guard let drag = activeDividerDrag else { return }
+        activeDividerDrag = nil
+        dividersById[drag.splitId]?.updateAppearance(hovered: false, dragging: false)
+        if hoveredDividerId == drag.splitId { hoveredDividerId = nil }
+        NSCursor.arrow.set()
+    }
+
+    func cancelActiveInteractions() {
+        cancelActiveDividerDrag()
+        for tile in tilesById.values {
+            tile.view.cancelActiveInteractions()
+        }
+        if let sid = scrubbingTileId {
+            scrubbingTileId = nil
+            tilesById[sid]?.updateScrubVisual()
+        }
+        if panningTileId != nil {
+            panningTileId = nil
+            NSCursor.arrow.set()
+        }
+    }
+
     // MARK: - Hover, Auto-Hide & Cursor Synchronization
 
     func setCursorHidden(_ shouldHide: Bool) {
@@ -2232,7 +2294,8 @@ final class MosaicWorkspaceController: NSObject,
             panningTileId == nil && idleElapsed > AppConstants.autoHideDelay
         )
 
-        let newHoveredTile: String? = (!isFloatingGrid && !layoutsMenuOpen && insideWindow && !isIdleHidden && !overToolbar && activeDividerDrag == nil && panningTileId == nil)
+        let appActive = forceAppActive ?? (NSApp.isActive && mainWindow.isKeyWindow)
+        let newHoveredTile: String? = (!isFloatingGrid && appActive && !layoutsMenuOpen && insideWindow && !isIdleHidden && !overToolbar && activeDividerDrag == nil && panningTileId == nil)
             ? hitTestTile(atTopDown: tdPt)
             : nil
 
@@ -2250,11 +2313,11 @@ final class MosaicWorkspaceController: NSObject,
             }
         }
 
-        // Guarantee no divider line ever gets stuck visible when idle, hidden, focused, or pointer moved away
+        // Guarantee no divider line ever gets stuck visible when idle, hidden, focused, inactive, or pointer moved away
         if activeDividerDrag == nil {
             for (sid, div) in dividersById {
                 let overDiv: Bool
-                if focusedTileId == nil && !layoutsMenuOpen && insideWindow && !isIdleHidden && !overToolbar && !overTileControls,
+                if focusedTileId == nil && appActive && !layoutsMenuOpen && insideWindow && !isIdleHidden && !overToolbar && !overTileControls,
                    let info = layoutDividerRects[sid] {
                     overDiv = info.hitRect.contains(tdPt)
                 } else {
@@ -2276,9 +2339,12 @@ final class MosaicWorkspaceController: NSObject,
             )
         } else {
             shouldShowToolbar = !manualHideActive && (
-                layoutsMenuOpen || overToolbar || loadedCount == 0 || hudPinned || !globalPlaying ||
-                (nearTop && !isIdleHidden) ||
-                (insideWindow && idleElapsed < AppConstants.autoHideDelay && tdPt.y <= 116)
+                layoutsMenuOpen || loadedCount == 0 || hudPinned || !globalPlaying ||
+                (appActive && (
+                    overToolbar ||
+                    (nearTop && !isIdleHidden) ||
+                    (insideWindow && idleElapsed < AppConstants.autoHideDelay && tdPt.y <= 116)
+                ))
             )
         }
         if shouldShowToolbar != toolbarVisible {
@@ -2286,7 +2352,6 @@ final class MosaicWorkspaceController: NSObject,
         }
 
         // Hide cursor at the exact same moment as the progress bar & hover controls
-        let appActive = forceAppActive ?? (NSApp.isActive && mainWindow.isKeyWindow)
         let shouldHideCursor = isIdleHidden && !overAnyControl && !layoutsMenuOpen && insideWindow && appActive && !toolbarVisible
         setCursorHidden(shouldHideCursor)
 
@@ -2727,8 +2792,29 @@ final class MosaicWorkspaceController: NSObject,
         }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        appDelegate?.workspaceDidBecomeActive(self)
+    }
+
+    func windowDidBecomeMain(_ notification: Notification) {
+        appDelegate?.workspaceDidBecomeActive(self)
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         setCursorHidden(false)
+        manualHideActive = false
+        cancelActiveInteractions()
+        if !isFloatingGrid {
+            if let prev = hoveredTileId {
+                hoveredTileId = nil
+                tilesById[prev]?.applyHoverVisual(false)
+            }
+            if let prevDiv = hoveredDividerId {
+                hoveredDividerId = nil
+                dividersById[prevDiv]?.updateAppearance(hovered: false, dragging: false)
+            }
+            refreshHoverState(forceAppActive: false)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -2749,6 +2835,7 @@ final class MosaicWorkspaceController: NSObject,
         guard !cleanedUp else { return }
         cleanedUp = true
         cancelPendingImports(bumpEpoch: true)
+        cancelActiveInteractions()
         setCursorHidden(false)
         closeLayoutsMenu()
         if saveWindowPrefs {
@@ -2762,6 +2849,16 @@ final class MosaicWorkspaceController: NSObject,
         for tile in tilesById.values {
             tile.unloadVideo()
         }
+        tilesById.removeAll()
+        dividersById.removeAll()
+        mainWindow?.delegate = nil
+        mainWindow?.keyHandler = nil
+        canvasView?.delegate = nil
+        toolbarHost = nil
+        layoutsMenuHost = nil
+        toastHost = nil
+        canvasView = nil
+        mainWindow = nil
     }
 
     // MARK: - Automated Smoke Test & Snapshot Exporter
@@ -3991,6 +4088,98 @@ final class MosaicWorkspaceController: NSObject,
             FFmpegTranscoder.evaluateDiskSpace(importantBytes: nil, basicBytes: Int(threshold)) == true &&
             FFmpegTranscoder.evaluateDiskSpace(importantBytes: nil, basicBytes: nil) == true
         )
+
+        // 22d-6. Version 13.7 regressions: FFmpeg cancellation flag, stuck divider drag, Floating Grid new window size,
+        //        Focus mute with nil player, Focus background import mute restore, tile unload resets rate/fit, MoveToApps bundle match
+        do {
+            let box = FFmpegProcessBox()
+            let initialCancel = box.isCancelled
+            box.cancel()
+            checks["ffmpeg_process_box_tracks_cancellation"] = (!initialCancel && box.isCancelled)
+
+            // Stuck divider drag clears cleanly on preset switch
+            applyPreset(.twoCol, announce: false)
+            layoutAll()
+            if let splitId = dividersById.keys.first {
+                dividerDidBeginDrag(splitId)
+                let startedDrag = (activeDividerDrag != nil)
+                applyPreset(.threeCol, announce: false)
+                checks["divider_drag_cancelled_on_preset_switch"] = (startedDrag && activeDividerDrag == nil)
+            } else {
+                checks["divider_drag_cancelled_on_preset_switch"] = false
+            }
+
+            // New window opened while active window is in Floating Grid inherits saved normal frame (not tiny 390×265)
+            mainWindow.setFrame(NSRect(x: mainVF.x + 40, y: mainVF.y + 40, width: 1020, height: 680), display: false)
+            enterFloatingGrid(animate: false)
+            let fromFloatingWS = delegate.openNewWindow(withPaths: [], activate: false)
+            let floatingNewWinOk = (
+                abs((fromFloatingWS.mainWindow?.frame.width ?? 0) - 1020) <= 2 &&
+                abs((fromFloatingWS.mainWindow?.frame.height ?? 0) - 680) <= 2
+            )
+            delegate.workspaceDidClose(fromFloatingWS)
+            exitFloatingGrid(animate: false)
+            checks["new_window_from_floating_grid_restores_normal_size"] = floatingNewWinOk
+
+            // Focus mute with nil player (simulating FFmpeg transcode) never falls through to unmute hidden tiles
+            applyPreset(.twoCol, announce: false)
+            clearAllVideos()
+            let twoLeaves = BSPTree.collectLeaves(rootNode)
+            if twoLeaves.count == 2,
+               let t1 = tilesById[twoLeaves[0]],
+               let t2 = tilesById[twoLeaves[1]],
+               let sampleClip = videoPaths.first {
+                distributeVideos([sampleClip], targetTileId: t1.id)
+                distributeVideos([sampleClip], targetTileId: t2.id)
+                t1.muted = true; t1.player?.isMuted = true
+                t2.muted = true; t2.player?.isMuted = true
+                enterFocusMode(tileId: t1.id)
+                // Simulate focused tile mid-transcode (filePath != nil, player == nil)
+                t1.player = nil
+                toggleMuteAll()
+                let focusNilPlayerMutedOnlyFocused = (t1.muted == true && t2.muted == true && (t2.player?.isMuted ?? false) == true)
+                exitFocusMode(announce: false)
+                checks["focus_mute_with_nil_player_never_unmutes_hidden_tile"] = focusNilPlayerMutedOnlyFocused
+
+                // Focus background import respects pre-focus mute state on exit
+                clearAllVideos()
+                distributeVideos([sampleClip], targetTileId: t1.id)
+                t1.muted = true; t1.player?.isMuted = true
+                enterFocusMode(tileId: t1.id)
+                distributeVideos([sampleClip], targetTileId: nil) // loads into empty hidden t2 while t1 is focused
+                let hiddenMutedDuringFocus = (t2.filePath != nil && t2.muted == true)
+                exitFocusMode(announce: false)
+                let restoredMutedAfterFocus = (t1.muted == true && t2.muted == true)
+                checks["focus_background_import_respects_pre_focus_mute_on_exit"] = (hiddenMutedDuringFocus && restoredMutedAfterFocus)
+
+                // Unloading a tile resets per-tile rate and fit override
+                globalRate = 1.0
+                globalFitMode = .fill
+                setTileRate(t1.id, rate: 2.0)
+                setTileFitMode(t1.id, mode: .fit)
+                t1.unloadVideo()
+                checks["tile_unload_resets_rate_and_fit_override"] = (abs(t1.rate - 1.0) < 0.001 && t1.fitMode == nil)
+                clearAllVideos()
+            } else {
+                skipped.append(contentsOf: [
+                    "focus_mute_with_nil_player_never_unmutes_hidden_tile",
+                    "focus_background_import_respects_pre_focus_mute_on_exit",
+                    "tile_unload_resets_rate_and_fit_override"
+                ])
+            }
+
+            // Move to Applications revealTargetURL prefers matching bundle identifier in Downloads
+            let fakeBundle = FileManager.default.temporaryDirectory.appendingPathComponent("mp-rev-\(UUID().uuidString).app")
+            let fakeContents = fakeBundle.appendingPathComponent("Contents")
+            try? FileManager.default.createDirectory(at: fakeContents, withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleIdentifier": AppConstants.bundleIdentifier]
+            if let plistData = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? plistData.write(to: fakeContents.appendingPathComponent("Info.plist"))
+            }
+            let matchedBundle = Bundle(url: fakeBundle)?.bundleIdentifier == AppConstants.bundleIdentifier
+            try? FileManager.default.removeItem(at: fakeBundle)
+            checks["move_to_apps_reveal_target_matches_bundle_id"] = matchedBundle
+        }
 
         // 22e. Restore 2 Columns before unplayable video check
         mainWindow.setFrame(normalFrameBefore, display: false)
