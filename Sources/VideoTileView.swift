@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreMedia
+import ImageIO
 import QuartzCore
 
 @MainActor
@@ -185,10 +186,6 @@ final class MosaicTileView: NSView {
         guard let ctrl = controller, let delegate = ctrl.delegate else { return }
         delegate.tileDidSelect(ctrl.id)
 
-        let localPt = convert(event.locationInWindow, from: nil)
-        let lx = localPt.x
-        let ly = localPt.y
-
         // Floating Grid interaction: drag anywhere on a loaded video to move window; double-click expands back
         if delegate.isFloatingGrid {
             if event.clickCount == 2 {
@@ -224,25 +221,36 @@ final class MosaicTileView: NSView {
         }
 
         let bW = ctrl.hoverBottomBar.frame.width
+        let barPt = ctrl.hoverBottomBar.convert(event.locationInWindow, from: nil)
 
-        // Scrub bar region inside visible 48pt bottom bar
-        if !ctrl.hoverBottomBar.isHidden, ly >= 10, ly <= 28, lx >= 18, lx <= 10 + bW - 8 {
+        // Scrub bar region inside visible 56pt bottom bar (converted directly into bottom-bar coords)
+        if !ctrl.isImage, !ctrl.hoverBottomBar.isHidden,
+           barPt.x >= 0, barPt.x <= bW, barPt.y >= 0, barPt.y <= 24 {
             delegate.tileDidWakeHUD()
             delegate.scrubbingTileId = ctrl.id
-            ctrl.scrub(atLocalX: lx)
+            ctrl.beginScrub(atBarX: barPt.x)
             return
         }
 
-        // Double-click always toggles play/pause for this video
+        // Double-click toggles play/pause for video tiles (ignored for static photos)
         if event.clickCount == 2 {
             panDrag = nil
-            delegate.tileDidDoubleClick(ctrl.id)
+            if !ctrl.isImage {
+                delegate.tileDidDoubleClick(ctrl.id)
+            }
             return
         }
 
         // Command-drag (⌘-drag) or dragging from bottom filename bar moves or swaps tiles (disabled while focused)
         let cmdHeld = event.modifierFlags.contains(.command)
-        let onBottomTitle = !ctrl.hoverBottomBar.isHidden && ly > 28 && ly <= 58 && lx >= 40
+        let onBottomTitle: Bool
+        if ctrl.hoverBottomBar.isHidden {
+            onBottomTitle = false
+        } else if ctrl.isImage {
+            onBottomTitle = barPt.x >= 0 && barPt.x <= bW && barPt.y >= 0 && barPt.y <= ctrl.hoverBottomBar.bounds.height
+        } else {
+            onBottomTitle = barPt.x >= 40 && barPt.x <= bW && barPt.y > 24 && barPt.y <= ctrl.hoverBottomBar.bounds.height
+        }
         if delegate.focusedTileId == nil, (cmdHeld || onBottomTitle) {
             delegate.tileDidWakeHUD()
             swapDrag = TileSwapDragState(sourceTileId: ctrl.id, targetTileId: nil)
@@ -264,8 +272,8 @@ final class MosaicTileView: NSView {
         guard let ctrl = controller, let delegate = ctrl.delegate, ctrl.loadingOverlay.isHidden else { return }
 
         if delegate.scrubbingTileId == ctrl.id {
-            let localPt = convert(event.locationInWindow, from: nil)
-            ctrl.scrub(atLocalX: localPt.x)
+            let barPt = ctrl.hoverBottomBar.convert(event.locationInWindow, from: nil)
+            ctrl.scrub(atBarX: barPt.x)
             return
         }
 
@@ -438,7 +446,7 @@ final class MosaicTileView: NSView {
         }
         if delegate.scrubbingTileId == ctrl.id {
             delegate.scrubbingTileId = nil
-            ctrl.updateScrubVisual()
+            ctrl.endScrub(atBarX: nil)
             delegate.tileDidUpdateScrubState()
         }
     }
@@ -452,7 +460,8 @@ final class MosaicTileView: NSView {
 
         if delegate.scrubbingTileId == ctrl.id {
             delegate.scrubbingTileId = nil
-            ctrl.updateScrubVisual()
+            let barPt = ctrl.hoverBottomBar.convert(event.locationInWindow, from: nil)
+            ctrl.endScrub(atBarX: barPt.x)
             delegate.tileDidUpdateScrubState()
         }
 
@@ -560,6 +569,7 @@ final class VideoTileController: NSObject {
     let timeLabel: NSTextField
     let scrubTrackLayer = CALayer()
     let scrubFillLayer = CALayer()
+    let scrubKnobLayer = CALayer()
 
     // Drop / swap highlight
     let dropHighlight: NSView
@@ -572,17 +582,28 @@ final class VideoTileController: NSObject {
     let loadingTitle: NSTextField
     let loadingSub: NSTextField
 
-    // Playback & transform state
+    // Playback, photo & transform state
     var filePath: String?
     var playbackPath: String?
+    var isImage: Bool = false
     private var protectedCacheURL: URL?
     var asset: AVURLAsset?
     var player: AVQueuePlayer?
     var looper: AVPlayerLooper?
     var playerLayer: AVPlayerLayer?
+    var imageLayer: CALayer?
     private var metadataTask: Task<Void, Never>?
     private var transcodeTask: Task<Void, Never>?
+    private var imageLoadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+
+    // Smooth chase-time scrubbing state
+    private var isSeekInProgress: Bool = false
+    private var chaseTime: CMTime = .invalid
+    var scrubPreviewTime: Double? = nil
+    private var wasPlayingBeforeScrub: Bool = false
+    private var pendingFinishAfterScrub: Bool = false
+    private var pendingResumeAfterScrub: Bool = false
 
     var videoAspect: CGFloat = 9.0 / 16.0
     var zoom: CGFloat = 1.0
@@ -611,7 +632,7 @@ final class VideoTileController: NSObject {
         self.videoHost = NSView(frame: view.bounds)
         self.emptyOverlay = NSView(frame: view.bounds)
         self.emptyIcon = NSImageView(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
-        self.emptyTitle = TileUIFactory.makeLabel(text: "Drop Videos Here", fontSize: 14, weight: .medium, color: NSColor(white: 1.0, alpha: 0.72), alignment: .center)
+        self.emptyTitle = TileUIFactory.makeLabel(text: "Drop Media Here", fontSize: 14, weight: .medium, color: NSColor(white: 1.0, alpha: 0.72), alignment: .center)
         self.emptySub = TileUIFactory.makeLabel(text: "or click to choose", fontSize: 12, weight: .regular, color: NSColor(white: 1.0, alpha: 0.38), alignment: .center)
         self.emptyActions = NSView(frame: NSRect(x: 0, y: 0, width: 96, height: 28))
 
@@ -654,10 +675,10 @@ final class VideoTileController: NSObject {
         }
         self.hoverPillSeps = seps
 
-        self.hoverBottomBar = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 48))
-        self.btnTilePlay = TileUIFactory.makeIconButton(symbol: "pause.fill", tooltip: "Play / Pause This Video", pointSize: 13, target: placeholderTarget, action: placeholderSel)
-        self.titleLabel = TileUIFactory.makeLabel(text: "", fontSize: 12, weight: .medium, color: NSColor(white: 1.0, alpha: 0.92), alignment: .left)
-        self.timeLabel = TileUIFactory.makeLabel(text: "0:00", fontSize: 11, weight: .regular, color: NSColor(white: 1.0, alpha: 0.62), alignment: .right)
+        self.hoverBottomBar = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 56))
+        self.btnTilePlay = TileUIFactory.makeIconButton(symbol: "pause.fill", tooltip: "Play / Pause This Video", pointSize: 15, target: placeholderTarget, action: placeholderSel)
+        self.titleLabel = TileUIFactory.makeLabel(text: "", fontSize: 13, weight: .medium, color: NSColor(white: 1.0, alpha: 0.92), alignment: .left)
+        self.timeLabel = TileUIFactory.makeLabel(text: "0:00", fontSize: 12, weight: .regular, color: NSColor(white: 1.0, alpha: 0.65), alignment: .right)
 
         self.dropHighlight = NSView(frame: view.bounds)
         self.dropPill = NSView(frame: NSRect(x: 0, y: 0, width: 150, height: 32))
@@ -730,7 +751,7 @@ final class VideoTileController: NSObject {
         for sep in hoverPillSeps { hoverTopBar.addSubview(sep) }
         view.addSubview(hoverTopBar)
 
-        // Bottom scrub & filename bar (48pt tall, 16pt corner radius)
+        // Bottom scrub & filename bar (56pt tall for videos, 36pt compact bar for photos, 16pt corner radius)
         hoverBottomBar.wantsLayer = true
         hoverBottomBar.layer?.backgroundColor = NSColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 0.88).cgColor
         hoverBottomBar.layer?.cornerRadius = 16
@@ -739,19 +760,27 @@ final class VideoTileController: NSObject {
         hoverBottomBar.isHidden = true
 
         btnTilePlay.target = self; btnTilePlay.action = #selector(onPlayPause)
-        titleLabel.toolTip = "⌘-drag video (or drag here) to move or swap tiles • Double-click to play/pause"
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        titleLabel.toolTip = "⌘-drag (or drag here) to move or swap tiles • Double-click video to play/pause"
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         hoverBottomBar.addSubview(btnTilePlay)
         hoverBottomBar.addSubview(titleLabel)
         hoverBottomBar.addSubview(timeLabel)
 
         scrubTrackLayer.backgroundColor = NSColor(white: 1.0, alpha: 0.22).cgColor
-        scrubTrackLayer.cornerRadius = 2
+        scrubTrackLayer.cornerRadius = 3
         hoverBottomBar.layer?.addSublayer(scrubTrackLayer)
 
         scrubFillLayer.backgroundColor = NSColor(white: 1.0, alpha: 0.92).cgColor
-        scrubFillLayer.cornerRadius = 2
+        scrubFillLayer.cornerRadius = 3
         hoverBottomBar.layer?.addSublayer(scrubFillLayer)
+
+        scrubKnobLayer.backgroundColor = NSColor.white.cgColor
+        scrubKnobLayer.cornerRadius = 6
+        scrubKnobLayer.shadowColor = NSColor.black.cgColor
+        scrubKnobLayer.shadowOpacity = 0.45
+        scrubKnobLayer.shadowRadius = 2
+        scrubKnobLayer.shadowOffset = CGSize(width: 0, height: -1)
+        hoverBottomBar.layer?.addSublayer(scrubKnobLayer)
         view.addSubview(hoverBottomBar)
 
         // Drop / swap highlight overlay
@@ -841,7 +870,7 @@ final class VideoTileController: NSObject {
     }
 
     func updateVideoFrame(width optW: CGFloat? = nil, height optH: CGFloat? = nil) {
-        guard let playerLayer else { return }
+        guard playerLayer != nil || imageLayer != nil else { return }
         let w = optW ?? videoHost.bounds.width
         let h = optH ?? videoHost.bounds.height
         guard w > 0, h > 0 else { return }
@@ -852,17 +881,123 @@ final class VideoTileController: NSObject {
         let layerH = base.height * z
         clampPan(tileW: w, tileH: h, layerW: layerW, layerH: layerH)
 
-        let lx = (w - layerW) * 0.5 + panX
-        let ly = (h - layerH) * 0.5 + panY
+        var lx = (w - layerW) * 0.5 + panX
+        var ly = (h - layerH) * 0.5 + panY
+        var drawW = layerW
+        var drawH = layerH
 
+        // 1pt overscan bleed on covered edges in Fill mode so AVPlayerLayer / Retina scaling never leaks a 1px black hairline
+        if effectiveFitMode == .fill && z >= 1.0 {
+            if drawW >= w - 0.5 {
+                lx -= 1
+                drawW += 2
+            }
+            if drawH >= h - 0.5 {
+                ly -= 1
+                drawH += 2
+            }
+        }
+
+        let targetFrame = NSRect(x: lx, y: ly, width: drawW, height: drawH)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        playerLayer.videoGravity = .resizeAspectFill
-        playerLayer.frame = NSRect(x: lx, y: ly, width: layerW, height: layerH)
+        if let playerLayer {
+            playerLayer.videoGravity = .resizeAspectFill
+            playerLayer.frame = targetFrame
+        }
+        if let imageLayer {
+            imageLayer.contentsGravity = .resizeAspectFill
+            imageLayer.frame = targetFrame
+        }
         CATransaction.commit()
     }
 
-    // MARK: Video Loading & Playback (AVFoundation + Optional FFmpeg Fallback)
+    // MARK: Media Loading & Playback (AVFoundation + Static Photos + FFmpeg Fallback)
+
+    func loadMedia(path: String, muted: Bool, startPaused: Bool = false) {
+        if MediaFiles.isStaticImagePath(path) {
+            loadPhoto(path: path)
+        } else {
+            loadVideo(path: path, muted: muted, startPaused: startPaused)
+        }
+    }
+
+    func loadPhoto(path: String) {
+        unloadVideo()
+
+        self.filePath = path
+        self.playbackPath = path
+        self.isImage = true
+        self.muted = true
+        self.individuallyPaused = false
+        self.lastKnownDuration = 0
+        self.zoom = 1.0
+        self.panX = 0
+        self.panY = 0
+        titleLabel.stringValue = (path as NSString).lastPathComponent
+        emptyOverlay.isHidden = true
+
+        let expectedGen = self.loadGeneration
+        let expectedPath = path
+        let fileName = (path as NSString).lastPathComponent
+        imageLoadTask = Task { @MainActor [weak self] in
+            let decoded: (CGImage, CGFloat)? = await Task.detached(priority: .userInitiated) {
+                let url = URL(fileURLWithPath: expectedPath)
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 4096
+                ]
+                let img = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
+                    ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
+                guard let cg = img, cg.width > 0, cg.height > 0 else { return nil }
+                return (cg, CGFloat(cg.width) / CGFloat(cg.height))
+            }.value
+
+            guard let self,
+                  !Task.isCancelled,
+                  self.loadGeneration == expectedGen,
+                  self.filePath == expectedPath else {
+                return
+            }
+
+            guard let (cgImage, aspect) = decoded else {
+                self.unloadVideo()
+                self.updateControlsUI()
+                self.delegate?.tileDidFailToLoad(self.id)
+                self.delegate?.tileDidUpdateToolbar()
+                self.delegate?.tileDidShowToast("Can't open \(fileName)")
+                return
+            }
+
+            let layer = CALayer()
+            layer.backgroundColor = NSColor.black.cgColor
+            layer.contents = cgImage
+            layer.contentsGravity = .resizeAspectFill
+            self.imageLayer?.removeFromSuperlayer()
+            self.imageLayer = layer
+            self.videoAspect = aspect
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.videoHost.layer?.addSublayer(layer)
+            CATransaction.commit()
+
+            self.layoutSubviews(width: self.lastLayoutWidth > 0 ? self.lastLayoutWidth : self.view.bounds.width,
+                                height: self.lastLayoutHeight > 0 ? self.lastLayoutHeight : self.view.bounds.height)
+            self.updateVideoFrame()
+            self.updateControlsUI()
+            self.delegate?.tileDidUpdateToolbar()
+            self.delegate?.tileDidUpdateScrubState()
+        }
+
+        layoutSubviews(width: lastLayoutWidth > 0 ? lastLayoutWidth : view.bounds.width,
+                       height: lastLayoutHeight > 0 ? lastLayoutHeight : view.bounds.height)
+        updateControlsUI()
+        delegate?.tileDidUpdateToolbar()
+    }
 
     func loadVideo(path: String, muted: Bool, startPaused: Bool = false) {
         unloadVideo()
@@ -1032,6 +1167,7 @@ final class VideoTileController: NSObject {
         CATransaction.setDisableActions(true)
         videoHost.layer?.addSublayer(layer)
         CATransaction.commit()
+        relayoutCurrentBounds()
         updateVideoFrame()
 
         emptyOverlay.isHidden = true
@@ -1112,12 +1248,23 @@ final class VideoTileController: NSObject {
         transcodeTask = nil
         metadataTask?.cancel()
         metadataTask = nil
+        imageLoadTask?.cancel()
+        imageLoadTask = nil
+        isSeekInProgress = false
+        chaseTime = .invalid
+        scrubPreviewTime = nil
+        wasPlayingBeforeScrub = false
+        pendingFinishAfterScrub = false
+        pendingResumeAfterScrub = false
         view.cancelActiveInteractions()
         setLoadingVisible(false)
         releasePlayerObjectsOnly()
+        imageLayer?.removeFromSuperlayer()
+        imageLayer = nil
 
         filePath = nil
         playbackPath = nil
+        isImage = false
         videoAspect = 9.0 / 16.0
         zoom = 1.0
         panX = 0
@@ -1129,6 +1276,7 @@ final class VideoTileController: NSObject {
         emptyOverlay.isHidden = false
         hoverTopBar.isHidden = true
         hoverBottomBar.isHidden = true
+        relayoutCurrentBounds()
     }
 
     func destroy() {
@@ -1146,7 +1294,7 @@ final class VideoTileController: NSObject {
     }
 
     func seek(to seconds: Double, exact: Bool = false) {
-        guard let player else { return }
+        guard let player, !isImage else { return }
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         if exact {
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -1155,8 +1303,56 @@ final class VideoTileController: NSObject {
         }
     }
 
+    /// Apple's chase-time smooth scrubbing: keeps only one exact-frame seek in flight at a time,
+    /// chasing the latest cursor position automatically as soon as each frame finishes decoding.
+    private func seekSmoothly(to seconds: Double) {
+        guard player != nil, !isImage else { return }
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        if CMTimeCompare(target, chaseTime) == 0 && isSeekInProgress {
+            return
+        }
+        chaseTime = target
+        if !isSeekInProgress {
+            trySeekToChaseTime()
+        }
+    }
+
+    private func trySeekToChaseTime() {
+        guard let player, chaseTime.isValid else {
+            isSeekInProgress = false
+            finalizePendingScrubIfNeeded()
+            return
+        }
+        isSeekInProgress = true
+        let target = chaseTime
+        let expectedGen = loadGeneration
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == expectedGen else { return }
+                if self.chaseTime.isValid && CMTimeCompare(target, self.chaseTime) != 0 {
+                    self.trySeekToChaseTime()
+                } else {
+                    self.isSeekInProgress = false
+                    self.finalizePendingScrubIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func finalizePendingScrubIfNeeded() {
+        guard pendingFinishAfterScrub else { return }
+        pendingFinishAfterScrub = false
+        let resume = pendingResumeAfterScrub
+        pendingResumeAfterScrub = false
+        scrubPreviewTime = nil
+        if resume && (delegate?.globalPlaying ?? true) && !individuallyPaused {
+            play()
+        }
+        updateScrubVisual()
+    }
+
     func timing() -> (current: Double, duration: Double) {
-        guard let player else { return (0, 0) }
+        guard let player, !isImage else { return (0, 0) }
         let c = CMTimeGetSeconds(player.currentTime())
         let cur = (c.isFinite && c >= 0) ? c : 0
         var dur = lastKnownDuration
@@ -1170,15 +1366,71 @@ final class VideoTileController: NSObject {
         return (cur, dur)
     }
 
-    func scrub(atLocalX lx: CGFloat) {
-        guard filePath != nil else { return }
-        let bW = hoverBottomBar.frame.width
-        let trackStart: CGFloat = 24
+    /// Computes target seconds from an X coordinate inside `hoverBottomBar` (where the scrub track starts at x = 14).
+    func computeScrubSeconds(atBarX bx: CGFloat, duration: Double) -> Double {
+        let bW = hoverBottomBar.bounds.width
+        let trackStart: CGFloat = 14
         let trackW = max(1, bW - 28)
-        let frac = min(max((lx - trackStart) / trackW, 0), 1)
+        let rawFrac = (bx - trackStart) / trackW
+        // Clean left-edge snap so clicking near the start always lands strictly on 0:00
+        if bx <= trackStart + 4 || rawFrac <= 0.012 {
+            return 0.0
+        }
+        let frac = min(max(rawFrac, 0), 1)
+        return Double(frac) * duration
+    }
+
+    func computeScrubSeconds(atLocalX lx: CGFloat, duration: Double) -> Double {
+        computeScrubSeconds(atBarX: lx - hoverBottomBar.frame.minX, duration: duration)
+    }
+
+    func beginScrub(atBarX bx: CGFloat) {
+        guard filePath != nil, !isImage else { return }
+        pendingFinishAfterScrub = false
+        pendingResumeAfterScrub = false
+        wasPlayingBeforeScrub = (player?.rate ?? 0) > 0.001
+        if wasPlayingBeforeScrub {
+            player?.pause()
+        }
+        scrub(atBarX: bx)
+    }
+
+    func scrub(atBarX bx: CGFloat) {
+        guard filePath != nil, !isImage else { return }
         let t = timing()
         if t.duration > 0 {
-            seek(to: Double(frac) * t.duration, exact: false)
+            let targetSec = computeScrubSeconds(atBarX: bx, duration: t.duration)
+            scrubPreviewTime = targetSec
+            seekSmoothly(to: targetSec)
+        }
+        updateScrubVisual()
+    }
+
+    func endScrub(atBarX bx: CGFloat?) {
+        guard filePath != nil, !isImage else {
+            scrubPreviewTime = nil
+            wasPlayingBeforeScrub = false
+            pendingFinishAfterScrub = false
+            pendingResumeAfterScrub = false
+            return
+        }
+        let t = timing()
+        if let bx, t.duration > 0 {
+            let finalSec = computeScrubSeconds(atBarX: bx, duration: t.duration)
+            scrubPreviewTime = finalSec
+            seekSmoothly(to: finalSec)
+        }
+        let resume = wasPlayingBeforeScrub
+        wasPlayingBeforeScrub = false
+        if isSeekInProgress {
+            // Keep scrubPreviewTime displayed and defer play() until the exact seek finishes
+            pendingFinishAfterScrub = true
+            pendingResumeAfterScrub = resume
+        } else {
+            scrubPreviewTime = nil
+            if resume && (delegate?.globalPlaying ?? true) && !individuallyPaused {
+                play()
+            }
         }
         updateScrubVisual()
     }
@@ -1277,10 +1529,12 @@ final class VideoTileController: NSObject {
         btnFocus.contentTintColor = isFocused
             ? NSColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1.0)
             : NSColor(white: 1.0, alpha: 0.88)
-        btnFocus.toolTip = isFocused ? "Exit Focus (S)" : "Focus Video (S)"
+        btnFocus.toolTip = isFocused ? "Exit Focus (S)" : (isImage ? "Focus Photo (S)" : "Focus Video (S)")
+        btnPick.toolTip = isImage ? "Replace Photo" : "Replace Video"
+        btnResetPan.toolTip = isImage ? "Center Photo (Reset Position)" : "Center Video (Reset Position)"
 
         let isPlayingThis = (delegate?.globalPlaying ?? true) && !individuallyPaused
-        btnTilePlay.image = TileUIFactory.makeSymbolImage(isPlayingThis ? "pause.fill" : "play.fill", pointSize: 13, weight: .semibold)
+        btnTilePlay.image = TileUIFactory.makeSymbolImage(isPlayingThis ? "pause.fill" : "play.fill", pointSize: 15, weight: .semibold)
     }
 
     private func applyHoverButtonIconSize(_ iconPt: CGFloat) {
@@ -1305,40 +1559,67 @@ final class VideoTileController: NSObject {
         btnClose.image = TileUIFactory.makeSymbolImage("xmark", pointSize: closePt)
     }
 
-    func updateScrubVisual(trackX: CGFloat = 14, trackY: CGFloat = 10, trackW optTrackW: CGFloat? = nil) {
-        guard filePath != nil else { return }
+    func updateScrubVisual(trackX: CGFloat = 14, trackY: CGFloat = 12, trackW optTrackW: CGFloat? = nil) {
+        guard filePath != nil, !isImage else { return }
         let bW = hoverBottomBar.bounds.width
         let tw = optTrackW ?? max(0, bW - 28)
         let t = timing()
-        let frac = t.duration > 0 ? min(max(t.current / t.duration, 0), 1) : 0
+        let displayCur = scrubPreviewTime ?? t.current
+        let frac = t.duration > 0 ? min(max(displayCur / t.duration, 0), 1) : 0
+        let fillW = (tw * CGFloat(frac)).rounded()
+        let isScrubbing = (delegate?.scrubbingTileId == id)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        scrubFillLayer.frame = NSRect(x: trackX, y: trackY, width: (tw * CGFloat(frac)).rounded(), height: 4)
-        scrubFillLayer.backgroundColor = (delegate?.scrubbingTileId == id)
+        scrubFillLayer.frame = NSRect(x: trackX, y: trackY, width: fillW, height: 6)
+        scrubFillLayer.backgroundColor = isScrubbing
             ? NSColor(red: 10 / 255, green: 132 / 255, blue: 1.0, alpha: 1.0).cgColor
             : NSColor(white: 1.0, alpha: 0.92).cgColor
+        let knobSize: CGFloat = isScrubbing ? 14 : 12
+        let knobX = (trackX + fillW - knobSize * 0.5).rounded()
+        let knobY = (trackY + 3 - knobSize * 0.5).rounded()
+        scrubKnobLayer.cornerRadius = knobSize * 0.5
+        scrubKnobLayer.frame = NSRect(x: knobX, y: knobY, width: knobSize, height: knobSize)
+        scrubKnobLayer.isHidden = (tw < 20)
         CATransaction.commit()
 
         if t.duration > 0 {
-            timeLabel.stringValue = "\(MediaFiles.formatTime(t.current)) / \(MediaFiles.formatTime(t.duration))"
+            timeLabel.stringValue = "\(MediaFiles.formatTime(displayCur)) / \(MediaFiles.formatTime(t.duration))"
         } else {
-            timeLabel.stringValue = MediaFiles.formatTime(t.current)
+            timeLabel.stringValue = MediaFiles.formatTime(displayCur)
         }
     }
 
-    func layoutSubviews(width w: CGFloat, height h: CGFloat) {
+    private var lastLayoutWidth: CGFloat = 0
+    private var lastLayoutHeight: CGFloat = 0
+    private var lastBleedRight: CGFloat = 0
+    private var lastBleedBottom: CGFloat = 0
+
+    func relayoutCurrentBounds() {
+        let w = lastLayoutWidth > 0 ? lastLayoutWidth : view.bounds.width
+        let h = lastLayoutHeight > 0 ? lastLayoutHeight : view.bounds.height
+        guard w > 0, h > 0 else { return }
+        layoutSubviews(width: w, height: h, bleedRight: lastBleedRight, bleedBottom: lastBleedBottom)
+    }
+
+    func layoutSubviews(width w: CGFloat, height h: CGFloat, bleedRight: CGFloat = 0, bleedBottom: CGFloat = 0) {
+        lastLayoutWidth = w
+        lastLayoutHeight = h
+        lastBleedRight = bleedRight
+        lastBleedBottom = bleedBottom
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        let bounds = NSRect(x: 0, y: 0, width: w, height: h)
-        videoHost.frame = bounds
-        if playerLayer != nil {
-            updateVideoFrame(width: w, height: h)
+        let hostBounds = NSRect(x: 0, y: 0, width: w + bleedRight, height: h + bleedBottom)
+        let uiBounds = NSRect(x: 0, y: bleedBottom, width: w, height: h)
+        videoHost.frame = hostBounds
+        if playerLayer != nil || imageLayer != nil {
+            updateVideoFrame(width: hostBounds.width, height: hostBounds.height)
         }
-        emptyOverlay.frame = bounds
-        dropHighlight.frame = bounds
-        loadingOverlay.frame = bounds
+        emptyOverlay.frame = uiBounds
+        dropHighlight.frame = uiBounds
+        loadingOverlay.frame = uiBounds
 
         let centerY = h * 0.5
         loadingSpinner.frame = NSRect(x: ((w - 24) * 0.5).rounded(), y: (centerY + 14).rounded(), width: 24, height: 24)
@@ -1361,29 +1642,42 @@ final class VideoTileController: NSObject {
         emptyClose.frame = NSRect(x: 62, y: 1, width: 26, height: 26)
         emptyClose.isHidden = !showClose
 
-        // Bottom progress bar: 48pt tall, full tile width (w - 20), 16pt corner radius
+        // Bottom bar: 56pt tall for videos (larger Play button + 6pt track + 12pt knob), 36pt compact filename bar for photos
         let bInset: CGFloat = 10
         let bW = max(0, w - bInset * 2)
-        let bH: CGFloat = 48
-        hoverBottomBar.frame = NSRect(x: bInset, y: bInset, width: bW, height: bH)
-        btnTilePlay.frame = NSRect(x: 10, y: 19, width: 24, height: 22)
+        let bH: CGFloat = isImage ? 36 : 56
+        hoverBottomBar.frame = NSRect(x: bInset, y: bleedBottom + bInset, width: bW, height: bH)
 
-        let showTime = bW >= 185
-        timeLabel.isHidden = !showTime
-        let timeW: CGFloat = showTime ? 76 : 0
-        if showTime {
-            timeLabel.frame = NSRect(x: max(0, bW - timeW - 14), y: 21, width: timeW, height: 17)
+        if isImage {
+            btnTilePlay.isHidden = true
+            timeLabel.isHidden = true
+            scrubTrackLayer.isHidden = true
+            scrubFillLayer.isHidden = true
+            scrubKnobLayer.isHidden = true
+            titleLabel.frame = NSRect(x: 14, y: 9, width: max(0, bW - 28), height: 18)
+        } else {
+            btnTilePlay.isHidden = false
+            scrubTrackLayer.isHidden = false
+            scrubFillLayer.isHidden = false
+            btnTilePlay.frame = NSRect(x: 10, y: 23, width: 28, height: 28)
+
+            let showTime = bW >= 195
+            timeLabel.isHidden = !showTime
+            let timeW: CGFloat = showTime ? 84 : 0
+            if showTime {
+                timeLabel.frame = NSRect(x: max(0, bW - timeW - 14), y: 28, width: timeW, height: 18)
+            }
+            titleLabel.frame = NSRect(x: 42, y: 28, width: max(0, bW - 50 - timeW - (showTime ? 8 : 6)), height: 18)
+
+            let trackX: CGFloat = 14
+            let trackY: CGFloat = 12
+            let trackW = max(0, bW - 28)
+            scrubTrackLayer.frame = NSRect(x: trackX, y: trackY, width: trackW, height: 6)
+            updateScrubVisual(trackX: trackX, trackY: trackY, trackW: trackW)
         }
-        titleLabel.frame = NSRect(x: 36, y: 21, width: max(0, bW - 44 - timeW - (showTime ? 8 : 6)), height: 18)
 
-        let trackX: CGFloat = 14
-        let trackY: CGFloat = 10
-        let trackW = max(0, bW - 28)
-        scrubTrackLayer.frame = NSRect(x: trackX, y: trackY, width: trackW, height: 4)
-        updateScrubVisual(trackX: trackX, trackY: trackY, trackW: trackW)
-
-        // Per-video hover options bar (Option B): 48pt tall, full tile width matching bottom bar, centered icons, 10pt gap above progress bar
-        let groups: [[NSButton]]
+        // Per-tile hover options bar: 48pt tall, full tile width matching bottom bar, centered icons, 10pt gap above bottom bar
+        let rawGroups: [[NSButton]]
         let btnSz: CGFloat
         let iconPt: CGFloat
         let btnGap: CGFloat
@@ -1391,7 +1685,7 @@ final class VideoTileController: NSObject {
         let sepH: CGFloat
 
         if bW < 116 {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute],
                 [btnClose]
             ]
@@ -1401,7 +1695,7 @@ final class VideoTileController: NSObject {
             sepStride = 6
             sepH = 16
         } else if bW < 172 {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute],
                 [btnFocus, btnClose]
             ]
@@ -1411,7 +1705,7 @@ final class VideoTileController: NSObject {
             sepStride = 6
             sepH = 16
         } else if bW < 258 {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute],
                 [btnResetZoom],
                 [btnFocus, btnClose]
@@ -1422,7 +1716,7 @@ final class VideoTileController: NSObject {
             sepStride = 6
             sepH = 16
         } else if bW < 328 {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
                 [btnFit],
@@ -1435,7 +1729,7 @@ final class VideoTileController: NSObject {
             sepStride = 6
             sepH = 16
         } else if bW < 384 {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute, btnSolo],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
                 [btnResetPan, btnFit],
@@ -1448,7 +1742,7 @@ final class VideoTileController: NSObject {
             sepStride = 6
             sepH = 18
         } else if bW < 444 {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute, btnSolo],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
                 [btnResetPan, btnFit],
@@ -1461,7 +1755,7 @@ final class VideoTileController: NSObject {
             sepStride = 7
             sepH = 20
         } else {
-            groups = [
+            rawGroups = [
                 [btnPick, btnMute, btnSolo],
                 [btnZoomOut, btnResetZoom, btnZoomIn],
                 [btnResetPan, btnFit],
@@ -1475,6 +1769,11 @@ final class VideoTileController: NSObject {
             sepH = 22
         }
 
+        // Photo tiles omit audio controls (Mute & Solo) cleanly
+        let groups: [[NSButton]] = isImage
+            ? rawGroups.map { $0.filter { $0 !== btnMute && $0 !== btnSolo } }.filter { !$0.isEmpty }
+            : rawGroups
+
         applyHoverButtonIconSize(iconPt)
 
         let visibleSet = Set(groups.flatMap { $0 }.map { ObjectIdentifier($0) })
@@ -1483,7 +1782,7 @@ final class VideoTileController: NSObject {
         }
 
         let pillH: CGFloat = 48
-        let sepCount = groups.count - 1
+        let sepCount = max(0, groups.count - 1)
         for (i, sep) in hoverPillSeps.enumerated() {
             sep.isHidden = i >= sepCount
         }
@@ -1513,8 +1812,8 @@ final class VideoTileController: NSObject {
             }
         }
 
-        let desiredPillY = bInset + bH + 10
-        let pillY = max(6, min(desiredPillY, max(6, h - pillH - 6)))
+        let desiredPillY = bleedBottom + bInset + bH + 10
+        let pillY = max(bleedBottom + 6, min(desiredPillY, max(bleedBottom + 6, bleedBottom + h - pillH - 6)))
         hoverTopBar.frame = NSRect(x: bInset, y: pillY, width: bW, height: pillH)
 
         CATransaction.commit()

@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.8}"
+APP_VERSION="${1:-13.9}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.8." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.9." >&2
   exit 1
 fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
@@ -16,7 +16,7 @@ SOURCES_DIR="$ROOT_DIR/Sources"
 SPARKLE_DIR="$ROOT_DIR/Vendor/Sparkle"
 SPARKLE_FW="$SPARKLE_DIR/Sparkle.framework"
 ICON_GEN="$ROOT_DIR/scripts/generate_icon.js"
-ICON_SRC="$ROOT_DIR/icons/MosaicPlay 3.jpg"
+ICON_SRC="$ROOT_DIR/icons/MosaicPlay 4.png"
 MODCACHE="${CLANG_MODULE_CACHE_PATH:-/tmp/swift_modcache}"
 
 SPARKLE_FEED_URL="https://github.com/mariovwoensel/MosaicPlay/releases/latest/download/appcast.xml"
@@ -66,6 +66,7 @@ TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   -framework SwiftUI \
   -framework AVFoundation \
   -framework CoreMedia \
+  -framework ImageIO \
   -framework QuartzCore \
   -framework UniformTypeIdentifiers \
   -framework Sparkle \
@@ -165,6 +166,24 @@ cat << PLIST > "$STAGE_APP/Contents/Info.plist"
 				<string>com.microsoft.windows-media-wmv</string>
 				<string>com.adobe.flash-video</string>
 				<string>public.folder</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Photo Files</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.jpeg</string>
+				<string>public.png</string>
+				<string>public.heic</string>
+				<string>public.heif</string>
+				<string>org.webmproject.webp</string>
+				<string>public.tiff</string>
+				<string>com.microsoft.bmp</string>
 			</array>
 		</dict>
 	</array>

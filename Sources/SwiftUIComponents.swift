@@ -226,7 +226,7 @@ struct FloatingToolbarView: View {
                 if hovering { hud.hoveredItemId = "add" }
                 else if hud.hoveredItemId == "add" { hud.hoveredItemId = nil }
             }
-            .help("Add Videos or Folder")
+            .help("Add Videos, Photos, or Folder")
 
             toolbarDivider
 
@@ -303,7 +303,7 @@ struct FloatingToolbarView: View {
                 id: "shuffle",
                 systemName: "shuffle",
                 tint: hud.hasPool ? .white.opacity(0.90) : .white.opacity(0.35),
-                tooltip: "Load Next / Random Videos From Folder Pool (N)",
+                tooltip: "Load Next / Random Media From Pool (N)",
                 hud: hud,
                 action: actions.onShuffle
             )
@@ -476,7 +476,7 @@ private struct MiniLayoutIconView: View {
     let preset: LayoutPreset
     let isActive: Bool
     let isHovering: Bool
-    var iconW: CGFloat = 26
+    var iconW: CGFloat = 28
     var iconH: CGFloat = 18
 
     var body: some View {
@@ -484,21 +484,17 @@ private struct MiniLayoutIconView: View {
         let gap: CGFloat = 2
         let innerW = iconW - pad * 2
         let innerH = iconH - pad * 2
+        let rects = preset.iconRects(inWidth: innerW, height: innerH, gap: gap)
 
         let fillOpacity: Double = isActive ? 0.28 : (isHovering ? 0.22 : 0.13)
         let strokeOpacity: Double = isActive ? 0.98 : (isHovering ? 0.96 : 0.84)
 
         ZStack(alignment: .topLeading) {
-            ForEach(Array(preset.normalizedRects.enumerated()), id: \.offset) { _, r in
-                let lg: CGFloat = r.0 > 0.001 ? gap * 0.5 : 0
-                let rg: CGFloat = (r.0 + r.2) < 0.995 ? gap * 0.5 : 0
-                let tg: CGFloat = r.1 > 0.001 ? gap * 0.5 : 0
-                let bg: CGFloat = (r.1 + r.3) < 0.995 ? gap * 0.5 : 0
-
-                let x = pad + r.0 * innerW + lg
-                let y = pad + r.1 * innerH + tg
-                let w = max(2, r.2 * innerW - lg - rg)
-                let h = max(2, r.3 * innerH - tg - bg)
+            ForEach(Array(rects.enumerated()), id: \.offset) { _, r in
+                let x = pad + r.minX
+                let y = pad + r.minY
+                let w = max(2, r.width)
+                let h = max(2, r.height)
 
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
                     .fill(Color.white.opacity(fillOpacity))
@@ -959,5 +955,88 @@ struct ToastHUDView: View {
             .fixedSize()
             .ignoresSafeArea()
             .environment(\.colorScheme, .dark)
+    }
+}
+
+// MARK: - Launch Update Available Pill (SwiftUI)
+
+@MainActor
+@Observable
+final class UpdateBannerState {
+    var availableVersion: String? = nil
+    var dismissed: Bool = false
+    var hoveredButton: String? = nil
+
+    var shouldShow: Bool {
+        availableVersion != nil && !dismissed
+    }
+}
+
+struct UpdateBannerView: View {
+    let banner: UpdateBannerState
+    let onUpdate: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255))
+                .frame(width: 8, height: 8)
+                .shadow(color: Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255, opacity: 0.75), radius: 4)
+
+            Text("MosaicPlay \(banner.availableVersion ?? "") is available")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(1)
+
+            Button(action: onUpdate) {
+                Text("Update…")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: banner.hoveredButton == "update" ? 1.0 : 0.92))
+                    )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering { banner.hoveredButton = "update" }
+                else if banner.hoveredButton == "update" { banner.hoveredButton = nil }
+            }
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(banner.hoveredButton == "dismiss" ? 0.96 : 0.65))
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(banner.hoveredButton == "dismiss" ? 0.14 : 0.0))
+                    )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering { banner.hoveredButton = "dismiss" }
+                else if banner.hoveredButton == "dismiss" { banner.hoveredButton = nil }
+            }
+            .help("Dismiss")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: 36)
+        .background(
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.42)))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .fixedSize()
+        .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
     }
 }

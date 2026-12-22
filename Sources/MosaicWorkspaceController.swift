@@ -118,6 +118,9 @@ struct ActiveDividerDrag {
 struct SavedFocusTileState {
     let muted: Bool
     let individuallyPaused: Bool
+    let fitMode: FitMode?
+    let panX: CGFloat
+    let panY: CGFloat
 }
 
 struct PoolAddResult: Sendable {
@@ -151,9 +154,11 @@ final class MosaicWorkspaceController: NSObject,
     var toolbarHost: NSHostingView<FloatingToolbarView>?
     var layoutsMenuHost: NSHostingView<LayoutsDropdownView>?
     var toastHost: NSHostingView<ToastHUDView>?
+    var updateBannerHost: NSHostingView<UpdateBannerView>?
 
     let toolbarHUD = ToolbarHUDState()
     let toastHUD = ToastHUDState()
+    let updateBanner = UpdateBannerState()
 
     // Tree & child controllers
     var rootNode: LayoutNode?
@@ -170,10 +175,11 @@ final class MosaicWorkspaceController: NSObject,
     var globalRate: Float = 1.0
     var videoPool: [String] = []
 
-    // Focus mode state (S to toggle single-video focus)
+    // Focus mode state (S to toggle single-tile focus; defaults to Fit Whole Video)
     var focusedTileId: String? = nil
     var savedFocusStates: [String: SavedFocusTileState] = [:]
     var savedFocusGlobalPlaying: Bool = true
+    var focusGlobalFitChanged: Bool = false
 
     // Interaction state
     var selectedTileId: String?
@@ -316,7 +322,7 @@ final class MosaicWorkspaceController: NSObject,
         guard let canvasView else { return }
 
         let actions = FloatingToolbarActions(
-            onAdd: { [weak self] in self?.closeLayoutsMenu(); self?.wakeHUD(); self?.openFilePicker(forTileId: nil, foldersOnly: false) },
+            onAdd: { [weak self] in self?.closeLayoutsMenu(); self?.wakeHUD(); self?.openFilePicker(forTileId: nil, kind: .allMedia) },
             onPlayPause: { [weak self] in self?.closeLayoutsMenu(); self?.wakeHUD(); self?.toggleGlobalPlayPause() },
             onRestart: { [weak self] in self?.closeLayoutsMenu(); self?.wakeHUD(); self?.restartAllVideos() },
             onMuteAll: { [weak self] in self?.closeLayoutsMenu(); self?.wakeHUD(); self?.toggleMuteAll() },
@@ -371,6 +377,24 @@ final class MosaicWorkspaceController: NSObject,
         tHost.isHidden = true
         canvasView.addSubview(tHost)
         self.toastHost = tHost
+
+        let uHost = NSHostingView(rootView: UpdateBannerView(
+            banner: updateBanner,
+            onUpdate: { [weak self] in
+                self?.appDelegate?.triggerUpdateCheckFromBanner()
+            },
+            onDismiss: { [weak self] in
+                self?.appDelegate?.dismissUpdateBannerAcrossWindows()
+            }
+        ))
+        uHost.safeAreaRegions = []
+        uHost.wantsLayer = true
+        uHost.layer?.backgroundColor = NSColor.clear.cgColor
+        uHost.layer?.isOpaque = false
+        uHost.frame = NSRect(x: 0, y: 26, width: 280, height: 36)
+        uHost.isHidden = true
+        canvasView.addSubview(uHost)
+        self.updateBannerHost = uHost
     }
 
     func startUITimer() {
@@ -526,6 +550,10 @@ final class MosaicWorkspaceController: NSObject,
             toastHost.removeFromSuperview()
             canvasView.addSubview(toastHost)
         }
+        if let updateBannerHost {
+            updateBannerHost.removeFromSuperview()
+            canvasView.addSubview(updateBannerHost)
+        }
         if let layoutsMenuHost {
             layoutsMenuHost.removeFromSuperview()
             canvasView.addSubview(layoutsMenuHost)
@@ -567,12 +595,23 @@ final class MosaicWorkspaceController: NSObject,
                 div.isHidden = true
             }
         } else {
-            for (leafId, rect) in leafRects {
+            let orderedLeaves = BSPTree.collectLeaves(rootNode)
+            for leafId in orderedLeaves {
+                guard let rect = leafRects[leafId] else { continue }
                 let tile = tilesById[leafId] ?? createTile(leafId)
                 tile.view.isHidden = false
                 let nsRect = rect.toAppKitRect(parentHeight: H)
-                tile.view.frame = nsRect
-                tile.layoutSubviews(width: nsRect.width, height: nsRect.height)
+                // In seamless mode (gapPx == 0), extend interior edges by 1pt underneath the adjacent sibling
+                // so Retina/scaled-display compositing never exposes a 1px black canvas hairline between columns/rows.
+                let bleedR: CGFloat = (gapPx == 0 && nsRect.maxX < W) ? 1 : 0
+                let bleedB: CGFloat = (gapPx == 0 && nsRect.minY > 0) ? 1 : 0
+                tile.view.frame = NSRect(
+                    x: nsRect.minX,
+                    y: nsRect.minY - bleedB,
+                    width: nsRect.width + bleedR,
+                    height: nsRect.height + bleedB
+                )
+                tile.layoutSubviews(width: nsRect.width, height: nsRect.height, bleedRight: bleedR, bleedBottom: bleedB)
             }
 
             for (splitId, info) in dividerRects {
@@ -608,6 +647,7 @@ final class MosaicWorkspaceController: NSObject,
 
         positionLayoutsMenuHost()
         positionToastHost()
+        positionUpdateBannerHost()
 
         CATransaction.commit()
     }
@@ -619,12 +659,10 @@ final class MosaicWorkspaceController: NSObject,
         } else {
             relevantTiles = loadedTiles
         }
-        toolbarHUD.isPlaying = globalPlaying && relevantTiles.contains { !$0.individuallyPaused }
-        if relevantTiles.isEmpty {
-            toolbarHUD.isPlaying = globalPlaying
-        }
-        toolbarHUD.hasLoadedVideos = !relevantTiles.isEmpty
-        toolbarHUD.anyUnmuted = relevantTiles.contains { !$0.muted }
+        let videoRelevant = relevantTiles.filter { !$0.isImage }
+        toolbarHUD.isPlaying = globalPlaying && (videoRelevant.isEmpty ? true : videoRelevant.contains { !$0.individuallyPaused })
+        toolbarHUD.hasLoadedVideos = !videoRelevant.isEmpty
+        toolbarHUD.anyUnmuted = videoRelevant.contains { !$0.muted }
         toolbarHUD.activePreset = activePreset
         toolbarHUD.orderedPresets = layoutOrderModel.orderedPresets
         toolbarHUD.isLayoutsMenuOpen = layoutsMenuOpen
@@ -718,6 +756,49 @@ final class MosaicWorkspaceController: NSObject,
         positionToastHost()
         toastHost.isHidden = false
         toastExpireTime = Date().timeIntervalSinceReferenceDate + duration
+        updateBannerHost?.isHidden = true
+    }
+
+    func positionUpdateBannerHost() {
+        guard let updateBannerHost, let canvasView else { return }
+        let W = canvasView.bounds.width
+        let H = canvasView.bounds.height
+        guard W > 0, H > 0 else { return }
+
+        updateBannerHost.layoutSubtreeIfNeeded()
+        let fit = updateBannerHost.fittingSize
+        let maxW = max(160, min(520, W - 24))
+        let pillW = min(max(180, ceil(fit.width)), maxW)
+        let pillH: CGFloat = 36
+
+        let barBottomY: CGFloat = toolbarHost?.frame.minY ?? (H - (isFloatingGrid ? 50 : 62))
+        let barMidX: CGFloat = toolbarHost?.frame.midX ?? (W * 0.5)
+        let rawX = (barMidX - pillW * 0.5).rounded()
+        let x = min(max(12, rawX), max(12, W - pillW - 12))
+        let y = max(12, (barBottomY - 10 - pillH).rounded())
+        updateBannerHost.frame = NSRect(x: x, y: y, width: pillW, height: pillH)
+    }
+
+    func showAvailableUpdateBanner(version: String) {
+        updateBanner.availableVersion = version
+        updateBanner.dismissed = false
+        positionUpdateBannerHost()
+        syncUpdateBannerVisibility()
+    }
+
+    func dismissUpdateBanner() {
+        updateBanner.dismissed = true
+        updateBannerHost?.isHidden = true
+    }
+
+    func syncUpdateBannerVisibility() {
+        guard let updateBannerHost else { return }
+        let toastShowing = (toastHost?.isHidden == false)
+        let shouldShow = updateBanner.shouldShow && !isFloatingGrid && !layoutsMenuOpen && !toastShowing && toolbarVisible
+        if shouldShow {
+            positionUpdateBannerHost()
+        }
+        updateBannerHost.isHidden = !shouldShow
     }
 
     // MARK: - Floating Grid Mode (Whole-Grid Always-on-Top PiP)
@@ -857,11 +938,15 @@ final class MosaicWorkspaceController: NSObject,
         }
 
         savedFocusGlobalPlaying = globalPlaying
+        focusGlobalFitChanged = false
         savedFocusStates.removeAll()
         for tile in tilesById.values {
             savedFocusStates[tile.id] = SavedFocusTileState(
                 muted: tile.muted,
-                individuallyPaused: tile.individuallyPaused
+                individuallyPaused: tile.individuallyPaused,
+                fitMode: tile.fitMode,
+                panX: tile.panX,
+                panY: tile.panY
             )
         }
 
@@ -881,36 +966,49 @@ final class MosaicWorkspaceController: NSObject,
         }
 
         target.view.isHidden = false
-        target.muted = false
-        target.player?.isMuted = false
-        globalPlaying = true
-        target.individuallyPaused = false
-        target.play()
+        // Default Focus mode to Fit Whole Video (centered, nothing cropped)
+        target.fitMode = .fit
+        target.panX = 0
+        target.panY = 0
+        if !target.isImage {
+            target.muted = false
+            target.player?.isMuted = false
+            globalPlaying = true
+            target.individuallyPaused = false
+            target.play()
+        }
 
         layoutAll()
+        target.updateVideoFrame()
         target.updateControlsUI()
         updateToolbarHUD()
         refreshHoverState()
 
-        if let path = target.filePath {
-            showToast("Focus: \((path as NSString).lastPathComponent) (S to return)")
-        }
+        showToast("Focus Activated")
     }
 
     func exitFocusMode(announce: Bool = false) {
-        guard focusedTileId != nil else { return }
+        guard let prevFocusedId = focusedTileId else { return }
         focusedTileId = nil
         globalPlaying = savedFocusGlobalPlaying
 
         for tile in tilesById.values {
             tile.view.isHidden = false
             if let saved = savedFocusStates[tile.id] {
-                tile.muted = saved.muted
-                tile.player?.isMuted = saved.muted
-                tile.individuallyPaused = saved.individuallyPaused
+                if !tile.isImage {
+                    tile.muted = saved.muted
+                    tile.player?.isMuted = saved.muted
+                    tile.individuallyPaused = saved.individuallyPaused
+                }
+                if tile.id == prevFocusedId && !focusGlobalFitChanged {
+                    tile.fitMode = saved.fitMode
+                    tile.panX = saved.panX
+                    tile.panY = saved.panY
+                }
             }
         }
         savedFocusStates.removeAll()
+        focusGlobalFitChanged = false
 
         for div in dividersById.values {
             div.isHidden = false
@@ -918,6 +1016,10 @@ final class MosaicWorkspaceController: NSObject,
 
         updateAllPlayback()
         layoutAll()
+        for tile in tilesById.values {
+            tile.updateVideoFrame()
+            tile.updateControlsUI()
+        }
         refreshHoverState()
 
         if announce {
@@ -1099,6 +1201,9 @@ final class MosaicWorkspaceController: NSObject,
 
     func toggleGlobalPlayPause() {
         if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
+            if focused.isImage {
+                return
+            }
             playbackEpoch &+= 1
             tilePlaybackEpochs[fid, default: 0] &+= 1
             focused.individuallyPaused.toggle()
@@ -1115,17 +1220,21 @@ final class MosaicWorkspaceController: NSObject,
         }
         let loaded = loadedTiles
         if loaded.isEmpty {
-            openFilePicker(forTileId: nil, foldersOnly: false)
+            openFilePicker(forTileId: nil, kind: .allMedia)
+            return
+        }
+        let loadedVideos = loaded.filter { !$0.isImage }
+        if loadedVideos.isEmpty {
             return
         }
         playbackEpoch &+= 1
-        let isEffectivelyPlaying = globalPlaying && loaded.contains { !$0.individuallyPaused }
+        let isEffectivelyPlaying = globalPlaying && loadedVideos.contains { !$0.individuallyPaused }
         if isEffectivelyPlaying {
             globalPlaying = false
         } else {
             globalPlaying = true
-            if loaded.allSatisfy({ $0.individuallyPaused }) {
-                for t in loaded {
+            if loadedVideos.allSatisfy({ $0.individuallyPaused }) {
+                for t in loadedVideos {
                     t.individuallyPaused = false
                     tilePlaybackEpochs[t.id, default: 0] &+= 1
                 }
@@ -1136,11 +1245,11 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleTilePlayPause(_ tileId: String) {
-        guard let tile = tilesById[tileId], tile.filePath != nil else { return }
+        guard let tile = tilesById[tileId], tile.filePath != nil, !tile.isImage else { return }
         playbackEpoch &+= 1
         if !globalPlaying {
             globalPlaying = true
-            for t in tilesById.values where t.filePath != nil && t.id != tileId {
+            for t in tilesById.values where t.filePath != nil && !t.isImage && t.id != tileId {
                 t.individuallyPaused = true
                 tilePlaybackEpochs[t.id, default: 0] &+= 1
             }
@@ -1154,7 +1263,7 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func restartAllVideos() {
-        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
+        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil, !focused.isImage {
             playbackEpoch &+= 1
             tilePlaybackEpochs[fid, default: 0] &+= 1
             focused.seek(to: 0, exact: true)
@@ -1166,7 +1275,7 @@ final class MosaicWorkspaceController: NSObject,
             showToast("Restarted Video")
             return
         }
-        let loaded = loadedTiles
+        let loaded = loadedTiles.filter { !$0.isImage }
         guard !loaded.isEmpty else { return }
         playbackEpoch &+= 1
         for t in loaded {
@@ -1176,11 +1285,11 @@ final class MosaicWorkspaceController: NSObject,
         }
         globalPlaying = true
         updateAllPlayback()
-        showToast("Restarted All Videos in Sync")
+        showToast("Restarted All Videos")
     }
 
     func toggleMuteAll() {
-        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
+        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil, !focused.isImage {
             focused.muted.toggle()
             focused.player?.isMuted = focused.muted
             focused.updateControlsUI()
@@ -1188,7 +1297,7 @@ final class MosaicWorkspaceController: NSObject,
             showToast(focused.muted ? "Muted" : "Unmuted")
             return
         }
-        let loaded = loadedTiles
+        let loaded = loadedTiles.filter { !$0.isImage }
         guard !loaded.isEmpty else { return }
         let anyUnmuted = loaded.contains { !$0.muted }
         for t in loaded {
@@ -1201,7 +1310,7 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleTileMute(_ tileId: String) {
-        guard let tile = tilesById[tileId], tile.filePath != nil else { return }
+        guard let tile = tilesById[tileId], tile.filePath != nil, !tile.isImage else { return }
         tile.muted.toggle()
         tile.player?.isMuted = tile.muted
         for t in tilesById.values { t.updateControlsUI() }
@@ -1209,8 +1318,8 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func soloTileAudio(_ tileId: String) {
-        guard let target = tilesById[tileId], let path = target.filePath else { return }
-        for t in loadedTiles {
+        guard let target = tilesById[tileId], !target.isImage, let path = target.filePath else { return }
+        for t in loadedTiles where !t.isImage {
             t.muted = (t.id != tileId)
             t.player?.isMuted = t.muted
             t.updateControlsUI()
@@ -1277,6 +1386,9 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func toggleGlobalFitMode() {
+        if focusedTileId != nil {
+            focusGlobalFitChanged = true
+        }
         globalFitMode = (globalFitMode == .fill) ? .fit : .fill
         for tile in tilesById.values {
             tile.fitMode = nil
@@ -1392,6 +1504,36 @@ final class MosaicWorkspaceController: NSObject,
 
     func clearAllVideos() {
         cancelPendingImports(bumpEpoch: true)
+        if let fid = focusedTileId, let t = tilesById[fid], !t.isImage {
+            exitFocusMode(announce: false)
+        }
+        for (id, t) in tilesById where t.filePath != nil && !t.isImage {
+            bumpTileLoadEpoch(id)
+            t.unloadVideo()
+            t.updateControlsUI()
+        }
+        videoPool.removeAll { MediaFiles.isSupportedVideoPath($0) }
+        updateToolbarHUD()
+        showToast("Cleared All Videos")
+    }
+
+    func clearAllPhotos() {
+        cancelPendingImports(bumpEpoch: true)
+        if let fid = focusedTileId, let t = tilesById[fid], t.isImage {
+            exitFocusMode(announce: false)
+        }
+        for (id, t) in tilesById where t.filePath != nil && t.isImage {
+            bumpTileLoadEpoch(id)
+            t.unloadVideo()
+            t.updateControlsUI()
+        }
+        videoPool.removeAll { MediaFiles.isStaticImagePath($0) }
+        updateToolbarHUD()
+        showToast("Cleared All Photos")
+    }
+
+    func clearAllMedia() {
+        cancelPendingImports(bumpEpoch: true)
         if focusedTileId != nil {
             exitFocusMode(announce: false)
         }
@@ -1402,7 +1544,7 @@ final class MosaicWorkspaceController: NSObject,
         }
         videoPool.removeAll()
         updateToolbarHUD()
-        showToast("Cleared all videos")
+        showToast("Cleared All Media")
     }
 
     @discardableResult
@@ -1519,7 +1661,7 @@ final class MosaicWorkspaceController: NSObject,
             if let tile = tilesById[lid] {
                 let startPaused = shouldStartTilePaused(lid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
                 bumpTileLoadEpoch(lid)
-                tile.loadVideo(
+                tile.loadMedia(
                     path: shuffled[i],
                     muted: allExistingMuted ? true : (i > 0),
                     startPaused: startPaused
@@ -1623,7 +1765,12 @@ final class MosaicWorkspaceController: NSObject,
         return createdIds
     }
 
-    func distributeVideosFromUI(_ rawPaths: [String], targetTileId: String?) {
+    func distributeVideosFromUI(
+        _ rawPaths: [String],
+        targetTileId: String?,
+        includeVideos: Bool = true,
+        includeImages: Bool = true
+    ) {
         cancelPendingShuffle()
         let reqSeq = nextImportSequence()
         if let tid = targetTileId {
@@ -1639,7 +1786,7 @@ final class MosaicWorkspaceController: NSObject,
             if let tid = targetTileId {
                 reservedTileRequests.removeValue(forKey: tid)
             }
-            let allPaths = MediaFiles.expandVideoPaths(rawPaths)
+            let allPaths = MediaFiles.expandMediaPaths(rawPaths, includeVideos: includeVideos, includeImages: includeImages)
             let batch = Self.classifyExpandedVideos(allPaths, hasFFmpeg: FFmpegTranscoder.locateFFmpeg() != nil)
             let capturedTilePlayback = Dictionary(uniqueKeysWithValues: tilesById.keys.map { ($0, tilePlaybackEpochs[$0] ?? 0) })
             applyClassifiedVideos(
@@ -1660,9 +1807,14 @@ final class MosaicWorkspaceController: NSObject,
         let capturedTargetEpoch = targetTileId.map { tileLoadEpochs[$0] ?? 0 }
         let hasFFmpegAtDispatch = FFmpegTranscoder.locateFFmpeg() != nil
         let taskId = UUID()
-        showToast(hasDirectory ? "Scanning folder…" : "Preparing videos…", duration: 1.5)
+        showToast(hasDirectory ? "Scanning folder…" : "Preparing media…", duration: 1.5)
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            let expanded = MediaFiles.expandVideoPaths(rawPaths, shouldCancel: { Task.isCancelled })
+            let expanded = MediaFiles.expandMediaPaths(
+                rawPaths,
+                includeVideos: includeVideos,
+                includeImages: includeImages,
+                shouldCancel: { Task.isCancelled }
+            )
             let batch = MosaicWorkspaceController.classifyExpandedVideos(
                 expanded,
                 hasFFmpeg: hasFFmpegAtDispatch,
@@ -1705,7 +1857,7 @@ final class MosaicWorkspaceController: NSObject,
             bumpTileLoadEpoch(tid)
             reservedTileRequests.removeValue(forKey: tid)
         }
-        let allPaths = MediaFiles.expandVideoPaths(rawPaths)
+        let allPaths = MediaFiles.expandMediaPaths(rawPaths, includeVideos: true, includeImages: true)
         let batch = Self.classifyExpandedVideos(allPaths, hasFFmpeg: FFmpegTranscoder.locateFFmpeg() != nil)
         let capturedTilePlayback = Dictionary(uniqueKeysWithValues: tilesById.keys.map { ($0, tilePlaybackEpochs[$0] ?? 0) })
         applyClassifiedVideos(
@@ -1842,7 +1994,11 @@ final class MosaicWorkspaceController: NSObject,
             let keepMuted = tile.filePath != nil ? tile.muted : allExistingMuted
             let startPaused = shouldStartTilePaused(tid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
             bumpTileLoadEpoch(tid)
-            tile.loadVideo(path: paths[0], muted: keepMuted, startPaused: startPaused)
+            tile.loadMedia(path: paths[0], muted: keepMuted, startPaused: startPaused)
+            if focusedTileId == tid {
+                tile.fitMode = .fit
+                tile.updateVideoFrame()
+            }
             if !shouldStayPaused {
                 globalPlaying = true
             }
@@ -1928,10 +2084,16 @@ final class MosaicWorkspaceController: NSObject,
             let shouldMute = allExistingMuted ? true : ((paths.count > 1) ? (hadAnyUnmuted || i > 0) : false)
             let startPaused = shouldStartTilePaused(sid, capturedTilePlaybackEpochs: capturedTilePlaybackEpochs)
             if let fid = focusedTileId, sid != fid {
-                savedFocusStates[sid] = SavedFocusTileState(muted: shouldMute, individuallyPaused: startPaused)
+                savedFocusStates[sid] = SavedFocusTileState(
+                    muted: shouldMute,
+                    individuallyPaused: startPaused,
+                    fitMode: nil,
+                    panX: 0,
+                    panY: 0
+                )
             }
             bumpTileLoadEpoch(sid)
-            tile.loadVideo(path: paths[i], muted: shouldMute, startPaused: startPaused)
+            tile.loadMedia(path: paths[i], muted: shouldMute, startPaused: startPaused)
         }
 
         if !shouldStayPaused {
@@ -2024,19 +2186,38 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func openFilePicker(forTileId targetTileId: String?, foldersOnly: Bool) {
+        openFilePicker(forTileId: targetTileId, kind: foldersOnly ? .foldersOnly : .allMedia)
+    }
+
+    func openFilePicker(forTileId targetTileId: String?, kind: MediaPickerKind) {
         let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: false)
         let panel = NSOpenPanel()
         if let initialFrame {
             panel.setFrame(initialFrame, display: false)
         }
-        panel.canChooseFiles = !foldersOnly
-        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.title = foldersOnly ? "Choose Folder of Videos" : "Choose Videos"
         panel.prompt = "Load"
 
-        if !foldersOnly {
+        switch kind {
+        case .videosOnly:
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.title = "Add Videos"
             panel.allowedContentTypes = MediaFiles.allowedOpenPanelContentTypes()
+        case .photosOnly:
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.title = "Add Photos"
+            panel.allowedContentTypes = MediaFiles.allowedImageOpenPanelContentTypes()
+        case .foldersOnly:
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.title = "Add Folder"
+        case .allMedia:
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = true
+            panel.title = "Choose Videos or Photos"
+            panel.allowedContentTypes = MediaFiles.allowedAllMediaOpenPanelContentTypes()
         }
 
         modalOpen = true
@@ -2046,9 +2227,12 @@ final class MosaicWorkspaceController: NSObject,
         lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
 
         guard response == .OK else { return }
-        let picked = panel.urls.map { $0.path }
+        let rawPicked = panel.urls.map { $0.path }
+        let picked = (kind == .foldersOnly) ? rawPicked : MediaFiles.sortPathsNaturally(rawPicked)
         if !picked.isEmpty {
-            distributeVideosFromUI(picked, targetTileId: targetTileId)
+            let includeVideos = (kind != .photosOnly)
+            let includeImages = (kind != .videosOnly)
+            distributeVideosFromUI(picked, targetTileId: targetTileId, includeVideos: includeVideos, includeImages: includeImages)
         }
     }
 
@@ -2076,8 +2260,33 @@ final class MosaicWorkspaceController: NSObject,
             version: MosaicPlayDocumentType.currentVersion,
             layoutOrder: layoutOrderModel.orderedPresets.map(\.rawValue),
             window: windowSettings,
-            fileDialogs: readCurrentFileDialogSettings(defaults: defaults)
+            fileDialogs: readCurrentFileDialogSettings(defaults: defaults),
+            checkForUpdatesOnLaunch: defaults.object(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey) == nil
+                ? true
+                : defaults.bool(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey)
         )
+    }
+
+    func applyImportedWindowFrame(_ winCfg: ExportedWindowSettings) {
+        let f = winCfg.frame
+        guard f.x.isFinite && f.y.isFinite && f.w.isFinite && f.h.isFinite && f.w > 0 && f.h > 0 else { return }
+        let prefs = SavedWindowPrefs(version: 1, isMaximized: winCfg.isMaximized, frame: f)
+        let resolvedRect = resolveInitialWindowFrame(savedOverride: prefs)
+        let resolvedSavedRect = SavedRect(
+            x: Double(resolvedRect.origin.x.rounded()),
+            y: Double(resolvedRect.origin.y.rounded()),
+            w: Double(resolvedRect.width.rounded()),
+            h: Double(resolvedRect.height.rounded())
+        )
+        lastWindowedMaximized = winCfg.isMaximized
+        lastWindowedFrame = resolvedSavedRect
+
+        if isFloatingGrid {
+            savedNormalFrameBeforeFloatingGrid = resolvedRect
+        } else if !isFullScreen && !transitioningFullScreen, let win = mainWindow {
+            win.setFrame(resolvedRect, display: true, animate: !isSmokeTest)
+            layoutAll()
+        }
     }
 
     func applyImportedSettings(_ doc: MosaicPlaySettingsDocument, defaults: UserDefaults = .standard) {
@@ -2085,28 +2294,9 @@ final class MosaicWorkspaceController: NSObject,
         layoutOrderModel.applyOrder(sanitizedOrder)
 
         if let winCfg = doc.window {
-            let f = winCfg.frame
-            if f.x.isFinite && f.y.isFinite && f.w.isFinite && f.h.isFinite && f.w > 0 && f.h > 0 {
-                let prefs = SavedWindowPrefs(version: 1, isMaximized: winCfg.isMaximized, frame: f)
-                let resolvedRect = resolveInitialWindowFrame(savedOverride: prefs)
-                let resolvedSavedRect = SavedRect(
-                    x: Double(resolvedRect.origin.x.rounded()),
-                    y: Double(resolvedRect.origin.y.rounded()),
-                    w: Double(resolvedRect.width.rounded()),
-                    h: Double(resolvedRect.height.rounded())
-                )
-                lastWindowedMaximized = winCfg.isMaximized
-                lastWindowedFrame = resolvedSavedRect
-
-                if isFloatingGrid {
-                    savedNormalFrameBeforeFloatingGrid = resolvedRect
-                } else if !isFullScreen && !transitioningFullScreen, let win = mainWindow {
-                    win.setFrame(resolvedRect, display: true, animate: !isSmokeTest)
-                    layoutAll()
-                }
-                if !isSmokeTest {
-                    saveWindowFramePrefs()
-                }
+            applyImportedWindowFrame(winCfg)
+            if !isSmokeTest {
+                saveWindowFramePrefs()
             }
         }
 
@@ -2114,8 +2304,39 @@ final class MosaicWorkspaceController: NSObject,
             applyImportedFileDialogSettings(dialogCfg, defaults: defaults)
         }
 
+        if let checkLaunch = doc.checkForUpdatesOnLaunch, (!isSmokeTest || defaults !== UserDefaults.standard) {
+            defaults.set(checkLaunch, forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey)
+        }
+
         updateToolbarHUD()
         showToast("Imported Settings")
+    }
+
+    func exportWindowGridEntry() -> ExportedWindowGridEntry {
+        let doc = exportGridDocument()
+        captureCurrentWindowFrame()
+        let winCfg: ExportedWindowSettings?
+        if let frame = lastWindowedFrame {
+            winCfg = ExportedWindowSettings(isMaximized: lastWindowedMaximized, frame: frame)
+        } else if let win = mainWindow {
+            let f = isFloatingGrid ? (savedNormalFrameBeforeFloatingGrid ?? win.frame) : win.frame
+            let vf = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? f
+            let rect = SavedRect(x: Double(f.origin.x.rounded()), y: Double(f.origin.y.rounded()), w: Double(f.width.rounded()), h: Double(f.height.rounded()))
+            let screenRect = SavedRect(x: Double(vf.origin.x.rounded()), y: Double(vf.origin.y.rounded()), w: Double(vf.width.rounded()), h: Double(vf.height.rounded()))
+            winCfg = ExportedWindowSettings(isMaximized: isFrameMaximized(rect, on: screenRect), frame: rect)
+        } else {
+            winCfg = nil
+        }
+        return ExportedWindowGridEntry(
+            activePreset: doc.activePreset,
+            globalFitMode: doc.globalFitMode,
+            gapPx: doc.gapPx,
+            globalRate: doc.globalRate,
+            layout: doc.layout,
+            tiles: doc.tiles,
+            videoPool: doc.videoPool,
+            window: winCfg
+        )
     }
 
     func exportGridDocument() -> MosaicPlayGridDocument {
@@ -2125,14 +2346,17 @@ final class MosaicWorkspaceController: NSObject,
         let exportedTiles: [ExportedTileState] = leafIds.map { id in
             if let tile = tilesById[id] {
                 let savedMuted = (focusedTileId != nil) ? (savedFocusStates[id]?.muted ?? tile.muted) : tile.muted
+                let savedFit = (focusedTileId == id && !focusGlobalFitChanged) ? savedFocusStates[id]?.fitMode : tile.fitMode
+                let savedPanX = (focusedTileId == id && !focusGlobalFitChanged) ? (savedFocusStates[id]?.panX ?? tile.panX) : tile.panX
+                let savedPanY = (focusedTileId == id && !focusGlobalFitChanged) ? (savedFocusStates[id]?.panY ?? tile.panY) : tile.panY
                 return ExportedTileState(
                     id: id,
                     filePath: tile.filePath,
                     muted: savedMuted,
                     zoom: Double(tile.zoom),
-                    panX: Double(tile.panX),
-                    panY: Double(tile.panY),
-                    fitMode: tile.fitMode?.rawValue,
+                    panX: Double(savedPanX),
+                    panY: Double(savedPanY),
+                    fitMode: savedFit?.rawValue,
                     rate: tile.rate,
                     videoAspect: tile.filePath != nil ? Double(tile.videoAspect) : nil
                 )
@@ -2159,13 +2383,15 @@ final class MosaicWorkspaceController: NSObject,
             globalRate: globalRate,
             layout: exportedTree,
             tiles: exportedTiles,
-            videoPool: videoPool.isEmpty ? nil : videoPool
+            videoPool: videoPool.isEmpty ? nil : videoPool,
+            window: nil,
+            windows: nil
         )
     }
 
-    private func loadRestoredGridTile(path: String, into tile: VideoTileController, state saved: ExportedTileState) {
+    func loadRestoredGridTile(path: String, into tile: VideoTileController, state saved: ExportedTileState) {
         bumpTileLoadEpoch(tile.id)
-        tile.loadVideo(path: path, muted: saved.muted, startPaused: false)
+        tile.loadMedia(path: path, muted: saved.muted, startPaused: false)
         if let aspect = saved.videoAspect, aspect.isFinite, aspect > 0.05, aspect < 20.0 {
             tile.videoAspect = CGFloat(aspect)
         }
@@ -2245,7 +2471,7 @@ final class MosaicWorkspaceController: NSObject,
                   let saved = tileStateById[savedId] else { continue }
             guard let rawPath = saved.filePath, !rawPath.isEmpty else { continue }
             let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-            guard fm.fileExists(atPath: path), MediaFiles.isSupportedVideoPath(path) else {
+            guard fm.fileExists(atPath: path), MediaFiles.isSupportedMediaPath(path) else {
                 missingPaths.append(path)
                 continue
             }
@@ -2263,7 +2489,7 @@ final class MosaicWorkspaceController: NSObject,
         if let savedPool = doc.videoPool {
             let existingPool = savedPool
                 .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-                .filter { fm.fileExists(atPath: $0) && MediaFiles.isSupportedVideoPath($0) }
+                .filter { fm.fileExists(atPath: $0) && MediaFiles.isSupportedMediaPath($0) }
             _ = addToVideoPool(existingPool)
         }
         _ = addToVideoPool(restoredPool)
@@ -2297,25 +2523,25 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     private func presentOpenGridFFmpegAlert(
-        pendingTiles: [PendingFFmpegGridTile],
-        missingCount: Int,
-        capturedImportEpoch: UInt64
+        pendingByWorkspace: [(MosaicWorkspaceController, [PendingFFmpegGridTile])],
+        missingCount: Int
     ) {
-        guard !isSmokeTest, !pendingTiles.isEmpty else { return }
+        let allPending = pendingByWorkspace.flatMap(\.1)
+        guard !isSmokeTest, !allPending.isEmpty else { return }
         var extSet = Set<String>()
-        for entry in pendingTiles {
+        for entry in allPending {
             let ext = ".\((entry.path as NSString).pathExtension.lowercased())"
             if ext.count > 1 { extSet.insert(ext) }
         }
         let exts = extSet.sorted().joined(separator: ", ")
-        let count = pendingTiles.count
+        let count = allPending.count
         let verb = count == 1 ? "requires" : "require"
         let noun = count == 1 ? "video" : "videos"
         let extSuffix = exts.isEmpty ? "" : " (\(exts))"
 
-        var body = "\(count) \(noun) in this grid\(extSuffix) \(verb) FFmpeg to play. All other videos have been loaded."
+        var body = "\(count) \(noun) in this grid\(extSuffix) \(verb) FFmpeg to play. All other media has been loaded."
         if missingCount > 0 {
-            let mNoun = missingCount == 1 ? "video was" : "videos were"
+            let mNoun = missingCount == 1 ? "file was" : "files were"
             body += "\n\n\(missingCount) \(mNoun) also not found at the saved path."
         }
 
@@ -2337,6 +2563,9 @@ final class MosaicWorkspaceController: NSObject,
 
         guard response == .alertFirstButtonReturn else { return }
 
+        let capturedSnapshots: [(MosaicWorkspaceController, UInt64, [PendingFFmpegGridTile])] = pendingByWorkspace.map {
+            ($0.0, $0.0.importEpoch, $0.1)
+        }
         let icon = appDelegate?.loadBundleAppIcon()
         let taskId = UUID()
         let task = Task { @MainActor [weak self] in
@@ -2347,29 +2576,31 @@ final class MosaicWorkspaceController: NSObject,
             let newlyConfigured = await FFmpegDialog.showAsync(missingFormatHint: exts.isEmpty ? nil : exts, appIcon: icon)
             self.modalOpen = false
             self.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
-            guard newlyConfigured,
-                  !self.cleanedUp,
-                  !Task.isCancelled,
-                  self.importEpoch == capturedImportEpoch else {
-                return
-            }
+            guard newlyConfigured, !self.cleanedUp, !Task.isCancelled else { return }
 
-            var loadedPaths: [String] = []
-            for entry in pendingTiles {
-                guard let tile = self.tilesById[entry.leafId],
-                      tile.filePath == nil,
-                      FileManager.default.fileExists(atPath: entry.path) else {
-                    continue
+            var loadedAny = false
+            for (ws, capturedEp, tiles) in capturedSnapshots {
+                guard !ws.cleanedUp, ws.importEpoch == capturedEp else { continue }
+                var loadedPaths: [String] = []
+                for entry in tiles {
+                    guard let tile = ws.tilesById[entry.leafId],
+                          tile.filePath == nil,
+                          FileManager.default.fileExists(atPath: entry.path) else {
+                        continue
+                    }
+                    ws.loadRestoredGridTile(path: entry.path, into: tile, state: entry.state)
+                    loadedPaths.append(entry.path)
                 }
-                self.loadRestoredGridTile(path: entry.path, into: tile, state: entry.state)
-                loadedPaths.append(entry.path)
+                if !loadedPaths.isEmpty {
+                    _ = ws.addToVideoPool(loadedPaths)
+                    ws.updateAllPlayback()
+                    ws.layoutAll()
+                    ws.updateToolbarHUD()
+                    ws.refreshHoverState()
+                    loadedAny = true
+                }
             }
-            if !loadedPaths.isEmpty {
-                _ = self.addToVideoPool(loadedPaths)
-                self.updateAllPlayback()
-                self.layoutAll()
-                self.updateToolbarHUD()
-                self.refreshHoverState()
+            if loadedAny {
                 self.showToast("FFmpeg configured — loading videos…")
             }
         }
@@ -2434,14 +2665,38 @@ final class MosaicWorkspaceController: NSObject,
     }
 
     func presentSaveGridPanel() {
+        var saveAllWindows = false
+        let openWindowCount = appDelegate?.workspaces.count ?? 1
+        if openWindowCount > 1 && !isSmokeTest {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            if let icon = appDelegate?.loadBundleAppIcon() {
+                alert.icon = icon
+            }
+            alert.messageText = "Save Grid"
+            alert.informativeText = "You have \(openWindowCount) MosaicPlay windows open. Save all \(openWindowCount) windows together, or only the current window?"
+            alert.addButton(withTitle: "Save All Windows…")
+            alert.addButton(withTitle: "Current Window Only…")
+            alert.addButton(withTitle: "Cancel")
+
+            modalOpen = true
+            setCursorHidden(false)
+            let choice = alert.runModal()
+            modalOpen = false
+            lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+            if choice == .alertThirdButtonReturn { return }
+            saveAllWindows = (choice == .alertFirstButtonReturn)
+        }
+
         let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: true)
         let panel = NSSavePanel()
         if let initialFrame {
             panel.setFrame(initialFrame, display: false)
         }
-        panel.title = "Save MosaicPlay Grid"
+        panel.title = saveAllWindows ? "Save All MosaicPlay Windows" : "Save MosaicPlay Grid"
         panel.prompt = "Save"
-        panel.nameFieldStringValue = "MosaicPlay Grid.json"
+        panel.nameFieldStringValue = saveAllWindows ? "MosaicPlay Windows.json" : "MosaicPlay Grid.json"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
 
@@ -2453,9 +2708,15 @@ final class MosaicWorkspaceController: NSObject,
 
         guard response == .OK, let url = panel.url else { return }
         do {
-            let data = try MosaicPlayDocumentCodec.encode(exportGridDocument())
+            let doc: MosaicPlayGridDocument
+            if saveAllWindows, let multi = appDelegate?.exportAllWindowsGridDocument() {
+                doc = multi
+            } else {
+                doc = exportGridDocument()
+            }
+            let data = try MosaicPlayDocumentCodec.encode(doc)
             try data.write(to: url, options: .atomic)
-            showToast("Saved Grid")
+            showToast(saveAllWindows ? "Saved \(openWindowCount) Windows" : "Saved Grid")
         } catch {
             showFileAlert(title: "Could Not Save Grid", message: error.localizedDescription)
         }
@@ -2484,18 +2745,29 @@ final class MosaicWorkspaceController: NSObject,
         do {
             let data = try MosaicPlayDocumentCodec.readBoundedData(from: url)
             let doc = try MosaicPlayDocumentCodec.decodeGrid(from: data)
-            let outcome = try applyImportedGrid(doc)
-            if !outcome.ffmpegPendingTiles.isEmpty {
-                presentOpenGridFFmpegAlert(
-                    pendingTiles: outcome.ffmpegPendingTiles,
-                    missingCount: outcome.missingPaths.count,
-                    capturedImportEpoch: importEpoch
-                )
-            } else if !outcome.missingPaths.isEmpty {
-                let n = outcome.missingPaths.count
-                showToast("Opened Grid • \(n) video\(n == 1 ? "" : "s") not found", duration: 3.4)
+            if let wins = doc.windows, wins.count > 1, let appDelegate {
+                let res = try appDelegate.applyImportedMultiWindowGrid(doc, primaryWorkspace: self)
+                if !res.pendingByWorkspace.isEmpty {
+                    presentOpenGridFFmpegAlert(pendingByWorkspace: res.pendingByWorkspace, missingCount: res.missingPaths.count)
+                } else if !res.missingPaths.isEmpty {
+                    let n = res.missingPaths.count
+                    showToast("Opened \(res.windowCount) Windows • \(n) file\(n == 1 ? "" : "s") not found", duration: 3.4)
+                } else {
+                    showToast("Opened \(res.windowCount) Windows")
+                }
             } else {
-                showToast("Opened Grid")
+                let outcome = try applyImportedGrid(doc)
+                if !outcome.ffmpegPendingTiles.isEmpty {
+                    presentOpenGridFFmpegAlert(
+                        pendingByWorkspace: [(self, outcome.ffmpegPendingTiles)],
+                        missingCount: outcome.missingPaths.count
+                    )
+                } else if !outcome.missingPaths.isEmpty {
+                    let n = outcome.missingPaths.count
+                    showToast("Opened Grid • \(n) file\(n == 1 ? "" : "s") not found", duration: 3.4)
+                } else {
+                    showToast("Opened Grid")
+                }
             }
         } catch {
             showFileAlert(title: "Could Not Open Grid", message: error.localizedDescription)
@@ -2794,11 +3066,13 @@ final class MosaicWorkspaceController: NSObject,
 
         let overToolbar = toolbarVisible && insideWindow && (toolbarHost != nil) &&
             isPoint(localPt, in: toolbarHost!.frame, margin: 8)
+        let overUpdateBanner = (updateBannerHost?.isHidden == false) && insideWindow && (updateBannerHost != nil) &&
+            isPoint(localPt, in: updateBannerHost!.frame, margin: 6)
         let overLayoutsMenu = layoutsMenuOpen && insideWindow && (layoutsMenuHost != nil) &&
             isPoint(localPt, in: layoutsMenuHost!.frame, margin: 6)
-        let overTileControls = !manualHideActive && insideWindow && !overToolbar && !overLayoutsMenu &&
+        let overTileControls = !manualHideActive && insideWindow && !overToolbar && !overLayoutsMenu && !overUpdateBanner &&
             isPointOverActiveTileControls(tdPt)
-        let overAnyControl = overToolbar || overLayoutsMenu || overTileControls
+        let overAnyControl = overToolbar || overUpdateBanner || overLayoutsMenu || overTileControls
 
         // Never hide controls, cursor, or tooltips while the cursor is resting on them or while Layouts menu is open
         if (overAnyControl || layoutsMenuOpen) && !manualHideActive {
@@ -2876,6 +3150,7 @@ final class MosaicWorkspaceController: NSObject,
         if let toastHost, !toastHost.isHidden, now > toastExpireTime, activeDividerDrag == nil {
             toastHost.isHidden = true
         }
+        syncUpdateBannerVisibility()
     }
 
     // MARK: - MosaicCanvasDelegate
@@ -3023,23 +3298,25 @@ final class MosaicWorkspaceController: NSObject,
             menu.addItem(.separator())
         }
 
-        add(tile.filePath != nil ? "Replace Video…" : "Choose Video…", tag: "\(tileId)|pick")
+        add(tile.filePath != nil ? (tile.isImage ? "Replace Photo…" : "Replace Video…") : "Choose Video or Photo…", tag: "\(tileId)|pick")
 
         if tile.filePath != nil {
             let isFocusedThis = (focusedTileId == tileId)
-            add(isFocusedThis ? "Exit Focus (S)" : "Focus Video (S)", tag: "\(tileId)|focus")
-            let isPlayingThis = globalPlaying && !tile.individuallyPaused
-            add(isPlayingThis ? "Pause This Video" : "Play This Video", tag: "\(tileId)|playpause")
-            add("Restart This Video", tag: "\(tileId)|restart")
-            menu.addItem(.separator())
+            add(isFocusedThis ? "Exit Focus (S)" : (tile.isImage ? "Focus Photo (S)" : "Focus Video (S)"), tag: "\(tileId)|focus")
+            if !tile.isImage {
+                let isPlayingThis = globalPlaying && !tile.individuallyPaused
+                add(isPlayingThis ? "Pause This Video" : "Play This Video", tag: "\(tileId)|playpause")
+                add("Restart This Video", tag: "\(tileId)|restart")
+                menu.addItem(.separator())
 
-            add(tile.muted ? "Unmute Audio" : "Mute Audio", tag: "\(tileId)|mute")
-            add("Solo Audio (Mute Others)", tag: "\(tileId)|solo")
+                add(tile.muted ? "Unmute Audio" : "Mute Audio", tag: "\(tileId)|mute")
+                add("Solo Audio (Mute Others)", tag: "\(tileId)|solo")
+            }
             menu.addItem(.separator())
 
             let fit = tile.effectiveFitMode
             add("Fill Tile (Crop to Edge)", tag: "\(tileId)|setfit|fill", checked: fit == .fill)
-            add("Fit Whole Video (No Crop)", tag: "\(tileId)|setfit|fit", checked: fit == .fit)
+            add(tile.isImage ? "Fit Whole Photo (No Crop)" : "Fit Whole Video (No Crop)", tag: "\(tileId)|setfit|fit", checked: fit == .fit)
             menu.addItem(.separator())
 
             let isZoomed = abs(tile.zoom - 1.0) > 0.01
@@ -3047,20 +3324,22 @@ final class MosaicWorkspaceController: NSObject,
             add("Zoom In (⌘+)", tag: "\(tileId)|zoomIn")
             add("Zoom Out (⌘-)", tag: "\(tileId)|zoomOut")
             add("Reset Zoom to 100% (⌘0)", tag: "\(tileId)|resetZoomOnly", enabled: isZoomed)
-            add("Center Video (Reset Position)", tag: "\(tileId)|resetPan", enabled: isPanned)
+            add(tile.isImage ? "Center Photo (Reset Position)" : "Center Video (Reset Position)", tag: "\(tileId)|resetPan", enabled: isPanned)
             add("Reset Zoom & Position", tag: "\(tileId)|resetZoom", enabled: isZoomed || isPanned)
 
-            let speedItem = NSMenuItem(title: "Playback Speed", action: nil, keyEquivalent: "")
-            let speedSub = NSMenu(title: "Playback Speed")
-            for sp in AppConstants.speedSteps {
-                let si = NSMenuItem(title: "\(sp)×", action: #selector(handleContextMenuAction(_:)), keyEquivalent: "")
-                si.target = self
-                si.representedObject = "\(tileId)|speed|\(sp)"
-                if abs(tile.rate - sp) < 0.01 { si.state = .on }
-                speedSub.addItem(si)
+            if !tile.isImage {
+                let speedItem = NSMenuItem(title: "Playback Speed", action: nil, keyEquivalent: "")
+                let speedSub = NSMenu(title: "Playback Speed")
+                for sp in AppConstants.speedSteps {
+                    let si = NSMenuItem(title: "\(sp)×", action: #selector(handleContextMenuAction(_:)), keyEquivalent: "")
+                    si.target = self
+                    si.representedObject = "\(tileId)|speed|\(sp)"
+                    if abs(tile.rate - sp) < 0.01 { si.state = .on }
+                    speedSub.addItem(si)
+                }
+                speedItem.submenu = speedSub
+                menu.addItem(speedItem)
             }
-            speedItem.submenu = speedSub
-            menu.addItem(speedItem)
         }
 
         menu.addItem(.separator())
@@ -3075,7 +3354,7 @@ final class MosaicWorkspaceController: NSObject,
 
         menu.addItem(.separator())
         if tile.filePath != nil {
-            add("Clear Video", tag: "\(tileId)|clear")
+            add(tile.isImage ? "Clear Photo" : "Clear Video", tag: "\(tileId)|clear")
         }
         add("Remove Tile", tag: "\(tileId)|close", enabled: totalTileCount > 1)
 
@@ -3375,6 +3654,7 @@ final class MosaicWorkspaceController: NSObject,
         toolbarHost = nil
         layoutsMenuHost = nil
         toastHost = nil
+        updateBannerHost = nil
         canvasView = nil
         mainWindow = nil
     }
@@ -3577,7 +3857,8 @@ final class MosaicWorkspaceController: NSObject,
         checks["menu_file_removed_reopen_last_session"] = (fileSubmenu?.item(withTitle: "Reopen Last Session") == nil)
         checks["removed_shortcuts_file_menu"] = (
             fileSubmenu?.item(withTitle: "Add Videos…")?.keyEquivalent == "" &&
-            fileSubmenu?.item(withTitle: "Open Folder of Videos…")?.keyEquivalent == ""
+            fileSubmenu?.item(withTitle: "Add Photos…")?.keyEquivalent == "" &&
+            fileSubmenu?.item(withTitle: "Add Folder…")?.keyEquivalent == ""
         )
         checks["floating_grid_menu_item_present"] = (viewSubmenu?.item(withTitle: "Toggle Floating Grid (P)") != nil)
         checks["focus_video_menu_item_present"] = (viewSubmenu?.item(withTitle: "Focus Active Video (S)") != nil)
@@ -3829,7 +4110,7 @@ final class MosaicWorkspaceController: NSObject,
             checks["hover_pill_10px_above_progress_bar"] = (abs(pillGap - 10) <= 1)
             checks["tile_bottom_bars_both_48pt_full_width"] = (
                 abs(tile.hoverTopBar.frame.height - 48) <= 1 &&
-                abs(tile.hoverBottomBar.frame.height - 48) <= 1 &&
+                abs(tile.hoverBottomBar.frame.height - 56) <= 1 &&
                 abs(tile.hoverTopBar.frame.width - tile.hoverBottomBar.frame.width) <= 1 &&
                 abs(tile.hoverTopBar.frame.minX - tile.hoverBottomBar.frame.minX) <= 1
             )
@@ -4848,6 +5129,173 @@ final class MosaicWorkspaceController: NSObject,
                     "grid_json_save_open_missing_and_ffmpeg_pending",
                     "grid_json_rejected_by_settings_decoder"
                 ])
+            }
+
+            // 22d-8. Version 13.9 checks: proportional layout icons, natural sort, launch update XML parser,
+            //        static photos + selective Clear menus, Focus Fit default + "Focus Activated", smooth 0:00 scrub snap,
+            //        larger 56 pt progress bar, and multi-window Grid JSON save/open
+            let r1p4 = LayoutPreset.onePlusFour.iconRects(inWidth: 26, height: 16, gap: 2)
+            let r4c = LayoutPreset.fourCol.iconRects(inWidth: 26, height: 16, gap: 2)
+            checks["layout_icons_proportional_equal_subtiles"] = (
+                r1p4.count == 5 &&
+                abs(r1p4[1].width - r1p4[2].width) < 0.01 &&
+                abs(r1p4[3].width - r1p4[4].width) < 0.01 &&
+                abs(r1p4[1].height - r1p4[3].height) < 0.01 &&
+                r4c.count == 4 &&
+                r4c.allSatisfy { abs($0.width - r4c[0].width) < 0.01 }
+            )
+
+            let naturalSorted = MediaFiles.sortPathsNaturally(["/tmp/Video 10.mp4", "/tmp/Video 2.mp4", "/tmp/Video 1.mp4"])
+            checks["open_panel_natural_finder_sort"] = (naturalSorted == ["/tmp/Video 1.mp4", "/tmp/Video 2.mp4", "/tmp/Video 10.mp4"])
+
+            let sampleXML = "<rss><channel><item><sparkle:shortVersionString>13.10</sparkle:shortVersionString></item></channel></rss>"
+            checks["launch_update_checker_parses_and_compares_versions"] = (
+                LaunchUpdateChecker.extractLatestVersion(fromAppcastXML: sampleXML) == "13.10" &&
+                LaunchUpdateChecker.isNewerVersion("13.10", than: "13.9") &&
+                LaunchUpdateChecker.isNewerVersion("13.9", than: "13.8-exp") &&
+                !LaunchUpdateChecker.isNewerVersion("13.8", than: "13.8") &&
+                !LaunchUpdateChecker.isNewerVersion("13.7", than: "13.8")
+            )
+
+            checks["file_and_playback_menus_have_13_9_items"] = (
+                fileSubmenu?.item(withTitle: "Add Photos…") != nil &&
+                fileSubmenu?.item(withTitle: "Add Folder…") != nil &&
+                fileSubmenu?.item(withTitle: "Clear All Photos") != nil &&
+                fileSubmenu?.item(withTitle: "Clear All Media") != nil &&
+                appSubmenu?.item(withTitle: "Check for Updates on Launch") != nil &&
+                NSApp.mainMenu?.item(withTitle: "Playback")?.submenu?.item(withTitle: "Slideshow") == nil
+            )
+
+            // Static photo tile + selective Clear All Videos / Photos / Media + Focus Fit default + Multi-Window Grid
+            let testPhoto1 = FileManager.default.temporaryDirectory.appendingPathComponent("mp-photo-1-\(UUID().uuidString).png")
+            let testPhoto2 = FileManager.default.temporaryDirectory.appendingPathComponent("mp-photo-2-\(UUID().uuidString).png")
+            let testPhoto3 = FileManager.default.temporaryDirectory.appendingPathComponent("mp-photo-3-\(UUID().uuidString).png")
+            func writeTestPNG(to url: URL, r: UInt8, g: UInt8, b: UInt8) {
+                guard let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 96,
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                    isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                ) else { return }
+                let color = NSColor(calibratedRed: CGFloat(r)/255, green: CGFloat(g)/255, blue: CGFloat(b)/255, alpha: 1)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                color.setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: 0, width: 64, height: 96)).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: url)
+                }
+            }
+            writeTestPNG(to: testPhoto1, r: 40, g: 130, b: 220)
+            writeTestPNG(to: testPhoto2, r: 220, g: 90, b: 130)
+            writeTestPNG(to: testPhoto3, r: 60, g: 190, b: 120)
+            defer {
+                try? FileManager.default.removeItem(at: testPhoto1)
+                try? FileManager.default.removeItem(at: testPhoto2)
+                try? FileManager.default.removeItem(at: testPhoto3)
+            }
+
+            applyPreset(.twoCol, announce: false)
+            clearAllMedia()
+            let pLeaves = BSPTree.collectLeaves(rootNode)
+            if pLeaves.count == 2, let pt1 = tilesById[pLeaves[0]], let pt2 = tilesById[pLeaves[1]] {
+                distributeVideos([testPhoto1.path], targetTileId: pt1.id)
+                let deadline = Date().addingTimeInterval(1.5)
+                while pt1.imageLayer == nil && Date() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                }
+                pt1.applyHoverVisual(true)
+                let photoTileOk = (
+                    pt1.isImage &&
+                    pt1.imageLayer != nil &&
+                    pt1.btnMute.isHidden &&
+                    pt1.btnTilePlay.isHidden &&
+                    abs(pt1.hoverBottomBar.frame.height - 36) <= 1
+                )
+                if let snapDir = snapshotDir {
+                    saveViewSnapshot(pt1.view, to: "\(snapDir)/tile_photo_hovered.png")
+                }
+                checks["static_photo_tile_loads_with_clean_hover_bar"] = photoTileOk
+
+                // Focus defaults to Fit Whole Video + toast "Focus Activated" + restores previous Fill & pan
+                globalFitMode = .fill
+                pt1.fitMode = nil
+                pt1.zoom = 1.4
+                pt1.panX = 15
+                pt1.panY = -10
+                enterFocusMode(tileId: pt1.id)
+                let focusFitOk = (pt1.effectiveFitMode == .fit && toastHUD.message == "Focus Activated")
+                exitFocusMode(announce: false)
+                let focusRestoredOk = (pt1.fitMode == nil && pt1.effectiveFitMode == .fill)
+                checks["focus_mode_defaults_to_fit_and_restores_and_short_toast"] = (focusFitOk && focusRestoredOk)
+
+                // Photo -> Video replacement immediately restores full 56pt progress bar and controls
+                if let sampleClip = videoPaths.first {
+                    distributeVideos([sampleClip], targetTileId: pt1.id)
+                    pt1.applyHoverVisual(true)
+                    let restoredAfterPhoto = (
+                        !pt1.isImage &&
+                        !pt1.btnTilePlay.isHidden &&
+                        !pt1.scrubTrackLayer.isHidden &&
+                        abs(pt1.hoverBottomBar.frame.height - 56) <= 1
+                    )
+                    checks["photo_replaced_by_video_restores_56pt_progress_bar"] = restoredAfterPhoto
+
+                    // Restore pt1 to photo for selective clear test
+                    distributeVideos([testPhoto1.path], targetTileId: pt1.id)
+                    distributeVideos([sampleClip], targetTileId: pt2.id)
+                    let leftEdgeSnapZero = (pt2.computeScrubSeconds(atBarX: 16, duration: 120) == 0.0 &&
+                                            pt2.computeScrubSeconds(atBarX: 2, duration: 120) == 0.0)
+                    checks["scrub_left_edge_snaps_to_exact_zero"] = leftEdgeSnapZero
+
+                    clearAllVideos()
+                    let clearedOnlyVideos = (pt1.filePath != nil && pt1.isImage && pt2.filePath == nil)
+                    distributeVideos([sampleClip], targetTileId: pt2.id)
+                    clearAllPhotos()
+                    let clearedOnlyPhotos = (pt1.filePath == nil && pt2.filePath != nil && !pt2.isImage)
+                    clearAllMedia()
+                    let clearedEverything = (pt1.filePath == nil && pt2.filePath == nil && videoPool.isEmpty)
+                    checks["clear_all_videos_photos_media_selective"] = (clearedOnlyVideos && clearedOnlyPhotos && clearedEverything)
+                } else {
+                    skipped.append(contentsOf: [
+                        "photo_replaced_by_video_restores_56pt_progress_bar",
+                        "scrub_left_edge_snaps_to_exact_zero",
+                        "clear_all_videos_photos_media_selective"
+                    ])
+                }
+
+                // Multi-window Grid JSON export & restore
+                clearAllMedia()
+                applyPreset(.twoCol, announce: false)
+                distributeVideos([testPhoto1.path], targetTileId: nil)
+                let win2 = delegate.openNewWindow(withPaths: [testPhoto2.path], activate: false)
+                win2.applyPreset(.threeCol, announce: false)
+                var multiWinOk = false
+                if let multiDoc = delegate.exportAllWindowsGridDocument(),
+                   let multiData = try? MosaicPlayDocumentCodec.encode(multiDoc),
+                   let decodedMulti = try? MosaicPlayDocumentCodec.decodeGrid(from: multiData) {
+                    delegate.workspaceDidClose(win2)
+                    clearAllMedia()
+                    if let restored = try? delegate.applyImportedMultiWindowGrid(decodedMulti, primaryWorkspace: self) {
+                        multiWinOk = (
+                            restored.windowCount == 2 &&
+                            delegate.workspaces.count == 2 &&
+                            activePreset == .twoCol &&
+                            delegate.workspaces[1].activePreset == .threeCol
+                        )
+                        if delegate.workspaces.count > 1 {
+                            delegate.workspaceDidClose(delegate.workspaces[1])
+                        }
+                    }
+                } else {
+                    delegate.workspaceDidClose(win2)
+                }
+                checks["multi_window_grid_json_export_and_restore"] = multiWinOk
+                clearAllMedia()
+            } else {
+                checks["static_photo_tile_loads_with_clean_hover_bar"] = false
+                checks["focus_mode_defaults_to_fit_and_restores_and_short_toast"] = false
+                checks["multi_window_grid_json_export_and_restore"] = false
             }
         }
 

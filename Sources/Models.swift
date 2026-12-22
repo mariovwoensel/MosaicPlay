@@ -5,14 +5,19 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.8"
+    static let fallbackVersion = "13.9"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
         "ogv", "mpeg", "mpg", "vob", "asf", "divx", "f4v"
     ]
     static let supportedExtensions: Set<String> = nativeVideoExtensions.union(ffmpegVideoExtensions)
+    static let staticImageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "tiff", "tif", "bmp"
+    ]
+    static let supportedMediaExtensions: Set<String> = supportedExtensions.union(staticImageExtensions)
     static let maxTiles = 16
+    static let maxImportedWindows = 16
     static let minRatio: CGFloat = 0.08
     static let maxRatio: CGFloat = 0.92
     static let minZoom: CGFloat = 0.4
@@ -22,6 +27,7 @@ enum AppConstants {
     static let videoSnapPx: CGFloat = 10
     static let autoHideDelay: TimeInterval = 2.2
     static let speedSteps: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    static let appcastFeedURL = "https://github.com/mariovwoensel/MosaicPlay/releases/latest/download/appcast.xml"
 
     static var appVersion: String {
         if let info = Bundle.main.infoDictionary,
@@ -43,6 +49,13 @@ enum SplitDirection: String, Codable, Sendable {
 enum FitMode: String, Codable, Sendable {
     case fill
     case fit
+}
+
+enum MediaPickerKind: Sendable {
+    case videosOnly
+    case photosOnly
+    case foldersOnly
+    case allMedia
 }
 
 enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -204,23 +217,111 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    /// Gap-aware BSP rectangles inside `(0, 0, width, height)` so every equal column/row has exact identical size.
+    func iconRects(inWidth width: CGFloat, height: CGFloat, gap: CGFloat) -> [CGRect] {
+        var out: [CGRect] = []
+        func splitH(_ r: CGRect, _ ratio: CGFloat) -> (CGRect, CGRect) {
+            let avail = max(0, r.width - gap)
+            let w1 = avail * ratio
+            let w2 = max(0, avail - w1)
+            return (
+                CGRect(x: r.minX, y: r.minY, width: w1, height: r.height),
+                CGRect(x: r.minX + w1 + gap, y: r.minY, width: w2, height: r.height)
+            )
+        }
+        func splitV(_ r: CGRect, _ ratio: CGFloat) -> (CGRect, CGRect) {
+            let avail = max(0, r.height - gap)
+            let h1 = avail * ratio
+            let h2 = max(0, avail - h1)
+            return (
+                CGRect(x: r.minX, y: r.minY, width: r.width, height: h1),
+                CGRect(x: r.minX, y: r.minY + h1 + gap, width: r.width, height: h2)
+            )
+        }
+        func splitCols(_ r: CGRect, _ count: Int) -> [CGRect] {
+            let avail = max(0, r.width - gap * CGFloat(count - 1))
+            let cw = avail / CGFloat(count)
+            return (0..<count).map { i in
+                CGRect(x: r.minX + CGFloat(i) * (cw + gap), y: r.minY, width: cw, height: r.height)
+            }
+        }
+        func splitRows(_ r: CGRect, _ count: Int) -> [CGRect] {
+            let avail = max(0, r.height - gap * CGFloat(count - 1))
+            let ch = avail / CGFloat(count)
+            return (0..<count).map { i in
+                CGRect(x: r.minX, y: r.minY + CGFloat(i) * (ch + gap), width: r.width, height: ch)
+            }
+        }
+
+        let full = CGRect(x: 0, y: 0, width: width, height: height)
+        switch self {
+        case .twoCol:
+            out = splitCols(full, 2)
+        case .twoRows:
+            out = splitRows(full, 2)
+        case .threeCol:
+            out = splitCols(full, 3)
+        case .fourCol:
+            out = splitCols(full, 4)
+        case .onePlusTwo:
+            let (big, right) = splitH(full, 0.5)
+            out = [big] + splitCols(right, 2)
+        case .onePlusTwoStacked:
+            let (big, right) = splitH(full, 0.6)
+            out = [big] + splitRows(right, 2)
+        case .onePlusFour:
+            let (big, right) = splitH(full, 0.5)
+            let rows = splitRows(right, 2)
+            out = [big] + splitCols(rows[0], 2) + splitCols(rows[1], 2)
+        case .centerStage:
+            let avail = max(0, full.width - gap * 2)
+            let sideW = avail * 0.25
+            let heroW = avail * 0.5
+            out = [
+                CGRect(x: 0, y: 0, width: sideW, height: height),
+                CGRect(x: sideW + gap, y: 0, width: heroW, height: height),
+                CGRect(x: sideW + gap + heroW + gap, y: 0, width: sideW, height: height)
+            ]
+        case .cinemaThree:
+            let (hero, strip) = splitV(full, 0.66)
+            out = [hero] + splitCols(strip, 3)
+        case .centerCockpit:
+            let avail = max(0, full.width - gap * 2)
+            let sideW = avail * 0.25
+            let heroW = avail * 0.5
+            let leftCol = CGRect(x: 0, y: 0, width: sideW, height: height)
+            let hero = CGRect(x: sideW + gap, y: 0, width: heroW, height: height)
+            let rightCol = CGRect(x: sideW + gap + heroW + gap, y: 0, width: sideW, height: height)
+            out = splitRows(leftCol, 2) + [hero] + splitRows(rightCol, 2)
+        case .twoByTwo:
+            let rows = splitRows(full, 2)
+            out = splitCols(rows[0], 2) + splitCols(rows[1], 2)
+        case .threeByTwo:
+            let rows = splitRows(full, 2)
+            out = splitCols(rows[0], 3) + splitCols(rows[1], 3)
+        case .fourByTwo:
+            let rows = splitRows(full, 2)
+            out = splitCols(rows[0], 4) + splitCols(rows[1], 4)
+        case .threeByThree:
+            let rows = splitRows(full, 3)
+            out = splitCols(rows[0], 3) + splitCols(rows[1], 3) + splitCols(rows[2], 3)
+        }
+        return out
+    }
+
     @MainActor
     func makeMenuIconImage(width: CGFloat = 20, height: CGFloat = 14) -> NSImage {
-        let rects = normalizedRects
+        let pad: CGFloat = 1
+        let gap: CGFloat = 1.5
+        let innerW = width - pad * 2
+        let innerH = height - pad * 2
+        let rects = iconRects(inWidth: innerW, height: innerH, gap: gap)
         let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
-            let pad: CGFloat = 1
-            let gap: CGFloat = 2
-            let innerW = width - pad * 2
-            let innerH = height - pad * 2
             for r in rects {
-                let lg: CGFloat = r.0 > 0.001 ? gap * 0.5 : 0
-                let rg: CGFloat = (r.0 + r.2) < 0.995 ? gap * 0.5 : 0
-                let tg: CGFloat = r.1 > 0.001 ? gap * 0.5 : 0
-                let bg: CGFloat = (r.1 + r.3) < 0.995 ? gap * 0.5 : 0
-                let x = pad + r.0 * innerW + lg
-                let y = pad + r.1 * innerH + tg
-                let w = max(2, r.2 * innerW - lg - rg)
-                let h = max(2, r.3 * innerH - tg - bg)
+                let x = pad + r.minX
+                let y = pad + r.minY
+                let w = max(2, r.width)
+                let h = max(2, r.height)
                 let box = NSRect(x: x + 0.5, y: y + 0.5, width: max(1, w - 1), height: max(1, h - 1))
                 let path = NSBezierPath(roundedRect: box, xRadius: 1, yRadius: 1)
                 NSColor.labelColor.withAlphaComponent(0.18).setFill()
@@ -850,6 +951,17 @@ enum MediaFiles {
         return AppConstants.supportedExtensions.contains(ext)
     }
 
+    static func isStaticImagePath(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        guard !name.isEmpty, !name.hasPrefix(".") else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return AppConstants.staticImageExtensions.contains(ext)
+    }
+
+    static func isSupportedMediaPath(_ path: String) -> Bool {
+        isSupportedVideoPath(path) || isStaticImagePath(path)
+    }
+
     static func isNativeVideoPath(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         guard !name.isEmpty, !name.hasPrefix(".") else { return false }
@@ -864,6 +976,16 @@ enum MediaFiles {
         return AppConstants.ffmpegVideoExtensions.contains(ext)
     }
 
+    static func sortPathsNaturally(_ paths: [String]) -> [String] {
+        paths.sorted { a, b in
+            let nameA = (a as NSString).lastPathComponent
+            let nameB = (b as NSString).lastPathComponent
+            let cmp = nameA.localizedStandardCompare(nameB)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+    }
+
     static func allowedOpenPanelContentTypes() -> [UTType] {
         var types: [UTType] = [.movie, .mpeg4Movie, .quickTimeMovie, .avi, .mpeg, .mpeg2TransportStream]
         let extraExts = ["mkv", "webm", "flv", "wmv", "ogv", "m2ts", "mts", "vob", "asf", "divx", "f4v", "3gp", "m4v"]
@@ -875,8 +997,44 @@ enum MediaFiles {
         return types
     }
 
+    static func allowedImageOpenPanelContentTypes() -> [UTType] {
+        var types: [UTType] = [.jpeg, .png, .heic, .heif, .webP, .tiff, .bmp]
+        for ext in ["jpg", "jpeg", "png", "heic", "heif", "webp", "tiff", "tif", "bmp"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.append(ut)
+            }
+        }
+        return types
+    }
+
+    static func allowedAllMediaOpenPanelContentTypes() -> [UTType] {
+        var types = allowedOpenPanelContentTypes()
+        for t in allowedImageOpenPanelContentTypes() where !types.contains(t) {
+            types.append(t)
+        }
+        return types
+    }
+
     static func expandVideoPaths(
         _ inputPaths: [String],
+        maxDepth: Int = 16,
+        maxFiles: Int = 2000,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> [String] {
+        expandMediaPaths(
+            inputPaths,
+            includeVideos: true,
+            includeImages: false,
+            maxDepth: maxDepth,
+            maxFiles: maxFiles,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    static func expandMediaPaths(
+        _ inputPaths: [String],
+        includeVideos: Bool = true,
+        includeImages: Bool = true,
         maxDepth: Int = 16,
         maxFiles: Int = 2000,
         shouldCancel: (() -> Bool)? = nil
@@ -885,6 +1043,11 @@ enum MediaFiles {
         var results: [String] = []
         var seenFiles = Set<String>()
         var seenDirs = Set<String>()
+
+        func matches(_ path: String) -> Bool {
+            (includeVideos && isSupportedVideoPath(path)) ||
+            (includeImages && isStaticImagePath(path))
+        }
 
         func visit(_ rawPath: String, depth: Int) {
             if shouldCancel?() == true { return }
@@ -908,7 +1071,7 @@ enum MediaFiles {
                     if shouldCancel?() == true || results.count >= maxFiles { break }
                     visit((path as NSString).appendingPathComponent(name), depth: depth + 1)
                 }
-            } else if isSupportedVideoPath(path), seenFiles.insert(path).inserted {
+            } else if matches(path), seenFiles.insert(path).inserted {
                 results.append(path)
             }
         }
@@ -999,6 +1162,7 @@ struct MosaicPlaySettingsDocument: Codable, Sendable {
     var layoutOrder: [String]
     var window: ExportedWindowSettings?
     var fileDialogs: ExportedFileDialogSettings?
+    var checkForUpdatesOnLaunch: Bool?
 }
 
 final class ExportedLayoutNode: Codable, @unchecked Sendable {
@@ -1109,6 +1273,17 @@ struct ExportedTileState: Codable, Sendable {
     var videoAspect: Double?
 }
 
+struct ExportedWindowGridEntry: Codable, Sendable {
+    var activePreset: String?
+    var globalFitMode: String
+    var gapPx: Double
+    var globalRate: Float
+    var layout: ExportedLayoutNode
+    var tiles: [ExportedTileState]
+    var videoPool: [String]?
+    var window: ExportedWindowSettings?
+}
+
 struct MosaicPlayGridDocument: Codable, Sendable {
     var type: String = MosaicPlayDocumentType.grid
     var version: Int = MosaicPlayDocumentType.currentVersion
@@ -1119,6 +1294,8 @@ struct MosaicPlayGridDocument: Codable, Sendable {
     var layout: ExportedLayoutNode
     var tiles: [ExportedTileState]
     var videoPool: [String]?
+    var window: ExportedWindowSettings?
+    var windows: [ExportedWindowGridEntry]?
 }
 
 struct PendingFFmpegGridTile: Sendable {
@@ -1185,6 +1362,74 @@ enum MosaicPlayDocumentCodec {
         }
         guard version == MosaicPlayDocumentType.currentVersion else {
             throw MosaicPlayDocumentError.unsupportedVersion(version)
+        }
+    }
+}
+
+// MARK: - Lightweight Launch-Only Update Checker (Zero Daemons / Zero Polling)
+
+enum LaunchUpdateChecker {
+    nonisolated static let checkOnLaunchDefaultsKey = "MosaicPlayCheckForUpdatesOnLaunch"
+
+    static var isCheckOnLaunchEnabled: Bool {
+        if UserDefaults.standard.object(forKey: checkOnLaunchDefaultsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: checkOnLaunchDefaultsKey)
+    }
+
+    static func setCheckOnLaunchEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: checkOnLaunchDefaultsKey)
+    }
+
+    /// Extracts the newest version string from a Sparkle appcast XML document.
+    static func extractLatestVersion(fromAppcastXML xml: String) -> String? {
+        let patterns = [
+            #"<sparkle:shortVersionString>\s*([^<\s]+)\s*</sparkle:shortVersionString>"#,
+            #"<sparkle:version>\s*([^<\s]+)\s*</sparkle:version>"#,
+            #"sparkle:shortVersionString="([^"]+)""#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []),
+               let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+               let range = Range(match.range(at: 1), in: xml) {
+                let raw = String(xml[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty { return raw }
+            }
+        }
+        return nil
+    }
+
+    static func normalizedNumericPrefix(_ version: String) -> String {
+        let base = version.split(separator: "-", maxSplits: 1).first.map(String.init) ?? version
+        return base.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns `true` when `remote` is strictly newer than `current` using numeric dot-version comparison.
+    static func isNewerVersion(_ remote: String, than current: String) -> Bool {
+        let r = normalizedNumericPrefix(remote)
+        let c = normalizedNumericPrefix(current)
+        guard !r.isEmpty, !c.isEmpty else { return false }
+        return r.compare(c, options: .numeric) == .orderedDescending
+    }
+
+    /// Performs a single lightweight read-only GET of `appcast.xml` with no retries and returns the new version if available.
+    static func checkOnce(currentVersion: String = AppConstants.appVersion) async -> String? {
+        guard let url = URL(string: AppConstants.appcastFeedURL) else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
+        req.httpMethod = "GET"
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  data.count <= 262_144,
+                  let xml = String(data: data, encoding: .utf8),
+                  let latest = extractLatestVersion(fromAppcastXML: xml),
+                  isNewerVersion(latest, than: currentVersion) else {
+                return nil
+            }
+            return latest
+        } catch {
+            return nil
         }
     }
 }

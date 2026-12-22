@@ -2,33 +2,6 @@
 ObjC.import("Cocoa");
 ObjC.import("Foundation");
 
-function rgba(r, g, b, a) {
-  return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r / 255, g / 255, b / 255, a);
-}
-
-// Smooth Apple-style superellipse (squircle) matching MosaicPlay.jpg's metallic rim
-function makeSquirclePath(x, y, w, h, n) {
-  const path = $.NSBezierPath.bezierPath;
-  const cx = x + w * 0.5;
-  const cy = y + h * 0.5;
-  const rx = w * 0.5;
-  const ry = h * 0.5;
-  const steps = 360;
-  const exp = 2.0 / (n || 5.2);
-
-  for (let i = 0; i <= steps; i++) {
-    const theta = (i / steps) * Math.PI * 2.0;
-    const ct = Math.cos(theta);
-    const st = Math.sin(theta);
-    const px = cx + Math.sign(ct) * Math.pow(Math.abs(ct), exp) * rx;
-    const py = cy + Math.sign(st) * Math.pow(Math.abs(st), exp) * ry;
-    if (i === 0) path.moveToPoint($.NSMakePoint(px, py));
-    else path.lineToPoint($.NSMakePoint(px, py));
-  }
-  path.closePath;
-  return path;
-}
-
 function renderFromSourceImagePNGData(srcImg, sizePx) {
   const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
     null, sizePx, sizePx, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
@@ -39,51 +12,17 @@ function renderFromSourceImagePNGData(srcImg, sizePx) {
   ctx.shouldAntialias = true;
   ctx.imageInterpolation = $.NSImageInterpolationHigh;
 
-  const s = sizePx / 1024.0;
-
-  // Transparent canvas
+  // Transparent canvas; MosaicPlay 4.png is a pre-framed 2048x2048 @ 300 PPI Liquid Glass squircle master
   $.NSColor.clearColor.set;
   $.NSRectFill($.NSMakeRect(0, 0, sizePx, sizePx));
 
-  // Standard macOS icon grid proportions (824x824 centered inside 1024x1024)
-  const pad = 100 * s;
-  const box = 1024 * s - pad * 2;
-  const squircle = makeSquirclePath(pad, pad, box, box, 4.8);
-
-  // Subtle macOS Dock drop shadow beneath the squircle
-  $.NSGraphicsContext.saveGraphicsState;
-  const shadow = $.NSShadow.alloc.init;
-  shadow.shadowOffset = $.NSMakeSize(0, -14 * s);
-  shadow.shadowBlurRadius = 28 * s;
-  shadow.shadowColor = rgba(0, 0, 0, 0.42);
-  shadow.set;
-  rgba(14, 16, 22, 1.0).setFill;
-  squircle.fill;
-  $.NSGraphicsContext.restoreGraphicsState;
-
-  // Exact glass rim crop from 2048x2048 icons/MosaicPlay 2.jpeg (inset ~2px inside rim for zero white fringe)
-  const imgW = Number(srcImg.size.width);
-  const imgH = Number(srcImg.size.height);
-  const scaleX = imgW / 2048.0;
-  const scaleY = imgH / 2048.0;
-  // Measured rim: left=327, right=1720, top=326, bottom=1720 -> AppKit bottom-up y = 2048 - 1719 = 329
-  const srcRect = $.NSMakeRect(
-    329 * scaleX,
-    329 * scaleY,
-    1390 * scaleX,
-    1390 * scaleY
-  );
-
-  // Clip to squircle and draw cropped artwork at full high-quality resolution
-  $.NSGraphicsContext.saveGraphicsState;
-  squircle.addClip;
+  // Pass NSZeroRect as fromRect so AppKit draws 100% of the full pixel bitmap regardless of 300 DPI point size
   srcImg.drawInRectFromRectOperationFraction(
-    $.NSMakeRect(pad, pad, box, box),
-    srcRect,
+    $.NSMakeRect(0, 0, sizePx, sizePx),
+    $.NSZeroRect,
     $.NSCompositingOperationSourceOver,
     1.0
   );
-  $.NSGraphicsContext.restoreGraphicsState;
 
   $.NSGraphicsContext.restoreGraphicsState;
   return rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
@@ -122,7 +61,7 @@ function makeFourCCAndLenBytes(fourCC, len) {
 function run(argv) {
   const outIcns = argv && argv.length > 0 ? argv[0] : "/tmp/AppIcon.icns";
   const cwd = ObjC.unwrap($.NSFileManager.defaultManager.currentDirectoryPath);
-  const srcPath = argv && argv.length > 1 ? argv[1] : (cwd + "/icons/MosaicPlay 3.jpg");
+  const srcPath = argv && argv.length > 1 ? argv[1] : (cwd + "/icons/MosaicPlay 4.png");
   const previewPng = argv && argv.length > 2 ? argv[2] : null;
 
   const srcImg = $.NSImage.alloc.initWithContentsOfFile($(srcPath));

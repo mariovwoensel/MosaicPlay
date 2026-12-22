@@ -14,6 +14,8 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     var layoutMenuRef: NSMenu?
     var pendingStartupPaths: [String] = []
     var isSmokeTest: Bool = false
+    var availableUpdateVersion: String? = nil
+    private var launchUpdateTask: Task<Void, Never>?
 
     init(isSmokeTest: Bool = false) {
         self.isSmokeTest = isSmokeTest
@@ -77,6 +79,32 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let first = openNewWindow(withPaths: paths, activate: true)
         NSApp.activate(ignoringOtherApps: true)
         first.mainWindow?.makeKeyAndOrderFront(nil)
+        scheduleLaunchUpdateCheckIfEnabled()
+    }
+
+    private func scheduleLaunchUpdateCheckIfEnabled() {
+        guard !isSmokeTest, LaunchUpdateChecker.isCheckOnLaunchEnabled else { return }
+        launchUpdateTask?.cancel()
+        launchUpdateTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard let newer = await LaunchUpdateChecker.checkOnce() else { return }
+            guard !Task.isCancelled else { return }
+            self.availableUpdateVersion = newer
+            for ws in self.workspaces {
+                ws.showAvailableUpdateBanner(version: newer)
+            }
+        }
+    }
+
+    func triggerUpdateCheckFromBanner() {
+        menuCheckForUpdates(nil)
+    }
+
+    func dismissUpdateBannerAcrossWindows() {
+        for ws in workspaces {
+            ws.dismissUpdateBanner()
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -143,10 +171,81 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if activate && !isSmokeTest {
             ws.mainWindow?.makeKeyAndOrderFront(nil)
         }
+        if let newer = availableUpdateVersion {
+            ws.showAvailableUpdateBanner(version: newer)
+        }
         if !paths.isEmpty {
             ws.distributeVideosFromUI(paths, targetTileId: nil)
         }
         return ws
+    }
+
+    func exportAllWindowsGridDocument() -> MosaicPlayGridDocument? {
+        guard !workspaces.isEmpty else { return nil }
+        let entries: [ExportedWindowGridEntry] = workspaces.map { $0.exportWindowGridEntry() }
+        guard let first = entries.first else { return nil }
+        return MosaicPlayGridDocument(
+            type: MosaicPlayDocumentType.grid,
+            version: MosaicPlayDocumentType.currentVersion,
+            activePreset: first.activePreset,
+            globalFitMode: first.globalFitMode,
+            gapPx: first.gapPx,
+            globalRate: first.globalRate,
+            layout: first.layout,
+            tiles: first.tiles,
+            videoPool: first.videoPool,
+            window: first.window,
+            windows: entries
+        )
+    }
+
+    func applyImportedMultiWindowGrid(
+        _ doc: MosaicPlayGridDocument,
+        primaryWorkspace: MosaicWorkspaceController,
+        hasFFmpegOverride: Bool? = nil
+    ) throws -> (windowCount: Int, loadedCount: Int, missingPaths: [String], pendingByWorkspace: [(MosaicWorkspaceController, [PendingFFmpegGridTile])]) {
+        let rawEntries = doc.windows ?? []
+        let entries = Array(rawEntries.prefix(AppConstants.maxImportedWindows))
+        guard !entries.isEmpty else {
+            let single = try primaryWorkspace.applyImportedGrid(doc, hasFFmpegOverride: hasFFmpegOverride)
+            return (1, single.loadedCount, single.missingPaths, single.ffmpegPendingTiles.isEmpty ? [] : [(primaryWorkspace, single.ffmpegPendingTiles)])
+        }
+
+        var totalLoaded = 0
+        var allMissing: [String] = []
+        var pendingByWS: [(MosaicWorkspaceController, [PendingFFmpegGridTile])] = []
+
+        for (idx, entry) in entries.enumerated() {
+            let targetWS: MosaicWorkspaceController
+            if idx == 0 {
+                targetWS = primaryWorkspace
+            } else {
+                targetWS = openNewWindow(withPaths: [], activate: !isSmokeTest)
+            }
+            if let winCfg = entry.window {
+                targetWS.applyImportedWindowFrame(winCfg)
+            }
+            let entryDoc = MosaicPlayGridDocument(
+                type: MosaicPlayDocumentType.grid,
+                version: MosaicPlayDocumentType.currentVersion,
+                activePreset: entry.activePreset,
+                globalFitMode: entry.globalFitMode,
+                gapPx: entry.gapPx,
+                globalRate: entry.globalRate,
+                layout: entry.layout,
+                tiles: entry.tiles,
+                videoPool: entry.videoPool,
+                window: entry.window,
+                windows: nil
+            )
+            let outcome = try targetWS.applyImportedGrid(entryDoc, hasFFmpegOverride: hasFFmpegOverride)
+            totalLoaded += outcome.loadedCount
+            allMissing.append(contentsOf: outcome.missingPaths)
+            if !outcome.ffmpegPendingTiles.isEmpty {
+                pendingByWS.append((targetWS, outcome.ffmpegPendingTiles))
+            }
+        }
+        return (entries.count, totalLoaded, allMissing, pendingByWS)
     }
 
     func workspaceDidClose(_ ws: MosaicWorkspaceController) {
@@ -199,6 +298,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let appMenu = NSMenu(title: AppConstants.appName)
         addItem(appMenu, title: "About \(AppConstants.appName)", action: #selector(menuAbout))
         addItem(appMenu, title: "Check for Updates…", action: #selector(menuCheckForUpdates(_:)))
+        addItem(appMenu, title: "Check for Updates on Launch", action: #selector(menuToggleCheckUpdatesOnLaunch))
         appMenu.addItem(.separator())
         addItem(appMenu, title: "Hide \(AppConstants.appName)", action: #selector(NSApplication.hide(_:)), key: "h", target: NSApp)
         addItem(appMenu, title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), key: "h", mods: [.command, .option], target: NSApp)
@@ -212,8 +312,9 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let fileMenu = NSMenu(title: "File")
         addItem(fileMenu, title: "New Window", action: #selector(menuNewWindow), key: "n")
         fileMenu.addItem(.separator())
-        addItem(fileMenu, title: "Add Videos…", action: #selector(menuOpenFiles))
-        addItem(fileMenu, title: "Open Folder of Videos…", action: #selector(menuOpenFolder))
+        addItem(fileMenu, title: "Add Videos…", action: #selector(menuAddVideos))
+        addItem(fileMenu, title: "Add Photos…", action: #selector(menuAddPhotos))
+        addItem(fileMenu, title: "Add Folder…", action: #selector(menuAddFolder))
         fileMenu.addItem(.separator())
         addItem(fileMenu, title: "Save Grid…", action: #selector(menuSaveGrid))
         addItem(fileMenu, title: "Open Grid…", action: #selector(menuOpenGrid))
@@ -221,7 +322,9 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         addItem(fileMenu, title: "Export Settings…", action: #selector(menuExportSettings))
         addItem(fileMenu, title: "Import Settings…", action: #selector(menuImportSettings))
         fileMenu.addItem(.separator())
-        addItem(fileMenu, title: "Clear All Videos", action: #selector(menuClearAll))
+        addItem(fileMenu, title: "Clear All Videos", action: #selector(menuClearAllVideos))
+        addItem(fileMenu, title: "Clear All Photos", action: #selector(menuClearAllPhotos))
+        addItem(fileMenu, title: "Clear All Media", action: #selector(menuClearAllMedia))
         addItem(fileMenu, title: "FFmpeg Support…", action: #selector(menuFFmpegSupport))
         fileMenu.addItem(.separator())
         addItem(fileMenu, title: "Close Window", action: #selector(NSWindow.performClose(_:)), key: "w", target: nil)
@@ -246,7 +349,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         addItem(playMenu, title: "Slower Speed ([)", action: #selector(menuSlower), key: "[")
         addItem(playMenu, title: "Faster Speed (])", action: #selector(menuFaster), key: "]")
         playMenu.addItem(.separator())
-        addItem(playMenu, title: "Shuffle / Load From Video Pool (N)", action: #selector(menuShuffle))
+        addItem(playMenu, title: "Shuffle / Load From Media Pool (N)", action: #selector(menuShuffle))
         playItem.submenu = playMenu
         mainMenu.addItem(playItem)
 
@@ -324,7 +427,16 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(menuCheckForUpdates(_:)) {
+            if let newer = availableUpdateVersion {
+                menuItem.title = "Update Available (\(newer))…"
+            } else {
+                menuItem.title = "Check for Updates…"
+            }
             return updaterController?.updater.canCheckForUpdates ?? false
+        }
+        if menuItem.action == #selector(menuToggleCheckUpdatesOnLaunch) {
+            menuItem.state = LaunchUpdateChecker.isCheckOnLaunchEnabled ? .on : .off
+            return true
         }
         if menuItem.action == #selector(menuSelectPreset(_:)),
            let raw = menuItem.representedObject as? String {
@@ -349,6 +461,11 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         activeWorkspace?.setCursorHidden(false)
         updaterController?.checkForUpdates(sender)
     }
+    @objc private func menuToggleCheckUpdatesOnLaunch() {
+        let next = !LaunchUpdateChecker.isCheckOnLaunchEnabled
+        LaunchUpdateChecker.setCheckOnLaunchEnabled(next)
+        activeWorkspace?.showToast(next ? "Check for Updates on Launch: On" : "Check for Updates on Launch: Off")
+    }
     @objc private func menuQuit() {
         for ws in workspaces {
             ws.cleanupResources(saveWindowPrefs: workspaces.count == 1 || ws === activeWorkspace)
@@ -359,13 +476,17 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func menuNewWindow() {
         _ = openNewWindow(withPaths: [], activate: true)
     }
-    @objc private func menuOpenFiles() {
+    @objc private func menuAddVideos() {
         activeWorkspace?.wakeHUD()
-        activeWorkspace?.openFilePicker(forTileId: nil, foldersOnly: false)
+        activeWorkspace?.openFilePicker(forTileId: nil, kind: .videosOnly)
     }
-    @objc private func menuOpenFolder() {
+    @objc private func menuAddPhotos() {
         activeWorkspace?.wakeHUD()
-        activeWorkspace?.openFilePicker(forTileId: nil, foldersOnly: true)
+        activeWorkspace?.openFilePicker(forTileId: nil, kind: .photosOnly)
+    }
+    @objc private func menuAddFolder() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.openFilePicker(forTileId: nil, kind: .foldersOnly)
     }
     @objc private func menuSaveGrid() {
         activeWorkspace?.wakeHUD()
@@ -383,9 +504,17 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         activeWorkspace?.wakeHUD()
         activeWorkspace?.presentImportSettingsPanel()
     }
-    @objc private func menuClearAll() {
+    @objc private func menuClearAllVideos() {
         activeWorkspace?.wakeHUD()
         activeWorkspace?.clearAllVideos()
+    }
+    @objc private func menuClearAllPhotos() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.clearAllPhotos()
+    }
+    @objc private func menuClearAllMedia() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.clearAllMedia()
     }
     @objc private func menuFFmpegSupport() {
         let icon = loadBundleAppIcon()
