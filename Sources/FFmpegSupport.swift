@@ -946,8 +946,8 @@ enum FFmpegDialog {
             alert.alertStyle = verified ? .informational : .warning
             if let appIcon { alert.icon = appIcon }
             alert.messageText = verified
-                ? "Optional FFmpeg Support: Active"
-                : "Optional FFmpeg Support: Found (Unverified)"
+                ? "FFmpeg Support: Active"
+                : "FFmpeg Support: Found (Unverified)"
             let versionDisplay = verified
                 ? (versionLine ?? "")
                 : "Could not verify FFmpeg version (timed out or unexpected output)"
@@ -976,18 +976,17 @@ enum FFmpegDialog {
             alert.alertStyle = .informational
             if let appIcon { alert.icon = appIcon }
             alert.messageText = missingFormatHint != nil
-                ? "Install Optional FFmpeg to Play \(missingFormatHint!)"
-                : "Optional FFmpeg Support: Not Installed"
+                ? "Install FFmpeg to Play \(missingFormatHint!)"
+                : "FFmpeg Support: Not Installed"
             alert.informativeText = """
             MosaicPlay plays .mp4, .mov, .m4v, and .3gp natively with Apple AVFoundation.
 
-            To also play .mkv, .webm, .avi, .wmv, .flv, .ts, and other formats, install FFmpeg via Homebrew in Terminal:
-              brew install ffmpeg
+            To also play .mkv, .webm, .avi, .wmv, .flv, .ts, and other formats, install FFmpeg via Homebrew in Terminal: brew install ffmpeg
 
-            Or if you already downloaded a standalone ffmpeg binary, click "Locate ffmpeg…" below.
+            Or if you already downloaded a standalone FFmpeg binary, click "Locate FFmpeg…" below.
             """
             alert.addButton(withTitle: "Copy \"brew install ffmpeg\"")
-            alert.addButton(withTitle: "Locate ffmpeg…")
+            alert.addButton(withTitle: "Locate FFmpeg…")
             alert.addButton(withTitle: "OK")
 
             let resp = alert.runModal()
@@ -1004,8 +1003,25 @@ enum FFmpegDialog {
     }
 
     private static func makeFFmpegOpenPanel() -> NSOpenPanel {
+        let defaults = UserDefaults.standard
+        var seededRect: NSRect? = nil
+        if !defaults.bool(forKey: "MosaicPlayDidSeedDefaultOpenPanelSize") {
+            let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let rect = NSRect(
+                x: vf.minX.rounded(),
+                y: vf.minY.rounded(),
+                width: max(860, vf.width.rounded()),
+                height: max(540, vf.height.rounded())
+            )
+            defaults.set(NSStringFromSize(rect.size), forKey: "NSNavPanelExpandedSizeForOpenMode")
+            defaults.set(true, forKey: "MosaicPlayDidSeedDefaultOpenPanelSize")
+            seededRect = rect
+        }
         let panel = NSOpenPanel()
-        panel.title = "Locate ffmpeg Executable"
+        if let seededRect {
+            panel.setFrame(seededRect, display: false)
+        }
+        panel.title = "Locate FFmpeg Executable"
         panel.message = "MosaicPlay will execute the selected file with '-version' to verify it is a working FFmpeg binary."
         panel.prompt = "Select"
         panel.canChooseFiles = true
@@ -1039,7 +1055,7 @@ enum FFmpegDialog {
         err.alertStyle = .warning
         if let appIcon { err.icon = appIcon }
         err.messageText = "Not a Valid FFmpeg Executable"
-        err.informativeText = "The selected file could not be verified as an executable ffmpeg binary."
+        err.informativeText = "The selected file could not be verified as an executable FFmpeg binary."
         err.addButton(withTitle: "OK")
         err.runModal()
     }

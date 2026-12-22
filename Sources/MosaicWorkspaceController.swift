@@ -1501,7 +1501,7 @@ final class MosaicWorkspaceController: NSObject,
             let needsFFmpeg = !hasFFmpeg && videoPool.contains { MediaFiles.requiresFFmpeg($0) }
             showToast(
                 needsFFmpeg
-                    ? "Install optional FFmpeg to shuffle these videos"
+                    ? "Install FFmpeg to shuffle these videos"
                     : "No available videos found in shuffle pool",
                 duration: 3.0
             )
@@ -1770,7 +1770,7 @@ final class MosaicWorkspaceController: NSObject,
                     } else {
                         resolvedPaths = batch.playableWithoutFFmpeg
                         if resolvedPaths.isEmpty {
-                            self.showToast("Install optional FFmpeg to play \(exts)", duration: 3.0)
+                            self.showToast("Install FFmpeg to play \(exts)", duration: 3.0)
                             return
                         }
                     }
@@ -1959,8 +1959,76 @@ final class MosaicWorkspaceController: NSObject,
         }
     }
 
+    private static let openPanelSizeDefaultsKey = "NSNavPanelExpandedSizeForOpenMode"
+    private static let savePanelSizeDefaultsKey = "NSNavPanelExpandedSizeForSaveMode"
+    private static let savePanelExpandedStateKey = "NSNavPanelExpandedStateForSaveMode"
+    private static let openPanelSeededDefaultsKey = "MosaicPlayDidSeedDefaultOpenPanelSize"
+    private static let savePanelSeededDefaultsKey = "MosaicPlayDidSeedDefaultSavePanelSize"
+
+    private func seedDefaultFilePanelSizeIfNeeded(isSave: Bool, defaults: UserDefaults = .standard) -> NSRect? {
+        guard !isSmokeTest || defaults !== UserDefaults.standard else { return nil }
+        let seedKey = isSave ? Self.savePanelSeededDefaultsKey : Self.openPanelSeededDefaultsKey
+        guard !defaults.bool(forKey: seedKey) else { return nil }
+        let vf = mainWindow?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetRect = NSRect(
+            x: vf.minX.rounded(),
+            y: vf.minY.rounded(),
+            width: max(860, vf.width.rounded()),
+            height: max(540, vf.height.rounded())
+        )
+        let sizeKey = isSave ? Self.savePanelSizeDefaultsKey : Self.openPanelSizeDefaultsKey
+        defaults.set(NSStringFromSize(targetRect.size), forKey: sizeKey)
+        if isSave {
+            defaults.set(true, forKey: Self.savePanelExpandedStateKey)
+        }
+        defaults.set(true, forKey: seedKey)
+        return targetRect
+    }
+
+    func readCurrentFileDialogSettings(defaults: UserDefaults = .standard) -> ExportedFileDialogSettings? {
+        func parseSize(forKey key: String) -> SavedDialogSize? {
+            guard let raw = defaults.string(forKey: key) else { return nil }
+            let sz = NSSizeFromString(raw)
+            guard sz.width.isFinite, sz.height.isFinite, sz.width >= 400, sz.height >= 300 else { return nil }
+            return SavedDialogSize(w: Double(sz.width.rounded()), h: Double(sz.height.rounded()))
+        }
+        let openSz = parseSize(forKey: Self.openPanelSizeDefaultsKey)
+        let saveSz = parseSize(forKey: Self.savePanelSizeDefaultsKey)
+        guard openSz != nil || saveSz != nil else { return nil }
+        return ExportedFileDialogSettings(openSize: openSz, saveSize: saveSz)
+    }
+
+    func applyImportedFileDialogSettings(_ cfg: ExportedFileDialogSettings, defaults: UserDefaults = .standard) {
+        guard !isSmokeTest || defaults !== UserDefaults.standard else { return }
+        let vf = mainWindow?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxW = max(860, vf.width.rounded())
+        let maxH = max(540, vf.height.rounded())
+
+        if let openSz = cfg.openSize, openSz.w.isFinite, openSz.h.isFinite, openSz.w > 0, openSz.h > 0 {
+            let clamped = NSSize(
+                width: min(max(520, CGFloat(openSz.w).rounded()), maxW),
+                height: min(max(360, CGFloat(openSz.h).rounded()), maxH)
+            )
+            defaults.set(NSStringFromSize(clamped), forKey: Self.openPanelSizeDefaultsKey)
+            defaults.set(true, forKey: Self.openPanelSeededDefaultsKey)
+        }
+        if let saveSz = cfg.saveSize, saveSz.w.isFinite, saveSz.h.isFinite, saveSz.w > 0, saveSz.h > 0 {
+            let clamped = NSSize(
+                width: min(max(520, CGFloat(saveSz.w).rounded()), maxW),
+                height: min(max(360, CGFloat(saveSz.h).rounded()), maxH)
+            )
+            defaults.set(NSStringFromSize(clamped), forKey: Self.savePanelSizeDefaultsKey)
+            defaults.set(true, forKey: Self.savePanelExpandedStateKey)
+            defaults.set(true, forKey: Self.savePanelSeededDefaultsKey)
+        }
+    }
+
     func openFilePicker(forTileId targetTileId: String?, foldersOnly: Bool) {
+        let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: false)
         let panel = NSOpenPanel()
+        if let initialFrame {
+            panel.setFrame(initialFrame, display: false)
+        }
         panel.canChooseFiles = !foldersOnly
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
@@ -1981,6 +2049,456 @@ final class MosaicWorkspaceController: NSObject,
         let picked = panel.urls.map { $0.path }
         if !picked.isEmpty {
             distributeVideosFromUI(picked, targetTileId: targetTileId)
+        }
+    }
+
+    // MARK: - Export / Import Settings & Save / Open Grid (JSON)
+
+    func exportSettingsDocument(defaults: UserDefaults = .standard) -> MosaicPlaySettingsDocument {
+        captureCurrentWindowFrame()
+        let windowSettings: ExportedWindowSettings?
+        if let frame = lastWindowedFrame {
+            windowSettings = ExportedWindowSettings(isMaximized: lastWindowedMaximized, frame: frame)
+        } else if let saved = loadWindowFramePrefs() {
+            windowSettings = ExportedWindowSettings(isMaximized: saved.isMaximized, frame: saved.frame)
+        } else if let win = mainWindow {
+            let f = win.frame
+            let vf = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? f
+            let rect = SavedRect(x: Double(f.origin.x.rounded()), y: Double(f.origin.y.rounded()), w: Double(f.width.rounded()), h: Double(f.height.rounded()))
+            let screenRect = SavedRect(x: Double(vf.origin.x.rounded()), y: Double(vf.origin.y.rounded()), w: Double(vf.width.rounded()), h: Double(vf.height.rounded()))
+            windowSettings = ExportedWindowSettings(isMaximized: isFrameMaximized(rect, on: screenRect), frame: rect)
+        } else {
+            windowSettings = nil
+        }
+
+        return MosaicPlaySettingsDocument(
+            type: MosaicPlayDocumentType.settings,
+            version: MosaicPlayDocumentType.currentVersion,
+            layoutOrder: layoutOrderModel.orderedPresets.map(\.rawValue),
+            window: windowSettings,
+            fileDialogs: readCurrentFileDialogSettings(defaults: defaults)
+        )
+    }
+
+    func applyImportedSettings(_ doc: MosaicPlaySettingsDocument, defaults: UserDefaults = .standard) {
+        let sanitizedOrder = LayoutOrderStore.sanitize(doc.layoutOrder)
+        layoutOrderModel.applyOrder(sanitizedOrder)
+
+        if let winCfg = doc.window {
+            let f = winCfg.frame
+            if f.x.isFinite && f.y.isFinite && f.w.isFinite && f.h.isFinite && f.w > 0 && f.h > 0 {
+                let prefs = SavedWindowPrefs(version: 1, isMaximized: winCfg.isMaximized, frame: f)
+                let resolvedRect = resolveInitialWindowFrame(savedOverride: prefs)
+                let resolvedSavedRect = SavedRect(
+                    x: Double(resolvedRect.origin.x.rounded()),
+                    y: Double(resolvedRect.origin.y.rounded()),
+                    w: Double(resolvedRect.width.rounded()),
+                    h: Double(resolvedRect.height.rounded())
+                )
+                lastWindowedMaximized = winCfg.isMaximized
+                lastWindowedFrame = resolvedSavedRect
+
+                if isFloatingGrid {
+                    savedNormalFrameBeforeFloatingGrid = resolvedRect
+                } else if !isFullScreen && !transitioningFullScreen, let win = mainWindow {
+                    win.setFrame(resolvedRect, display: true, animate: !isSmokeTest)
+                    layoutAll()
+                }
+                if !isSmokeTest {
+                    saveWindowFramePrefs()
+                }
+            }
+        }
+
+        if let dialogCfg = doc.fileDialogs {
+            applyImportedFileDialogSettings(dialogCfg, defaults: defaults)
+        }
+
+        updateToolbarHUD()
+        showToast("Imported Settings")
+    }
+
+    func exportGridDocument() -> MosaicPlayGridDocument {
+        let root = rootNode ?? BSPTree.buildPresetTree(LayoutPreset.defaultPreset, reuseIds: [])
+        let exportedTree = ExportedLayoutNode.fromLayoutNode(root)
+        let leafIds = BSPTree.collectLeaves(root)
+        let exportedTiles: [ExportedTileState] = leafIds.map { id in
+            if let tile = tilesById[id] {
+                let savedMuted = (focusedTileId != nil) ? (savedFocusStates[id]?.muted ?? tile.muted) : tile.muted
+                return ExportedTileState(
+                    id: id,
+                    filePath: tile.filePath,
+                    muted: savedMuted,
+                    zoom: Double(tile.zoom),
+                    panX: Double(tile.panX),
+                    panY: Double(tile.panY),
+                    fitMode: tile.fitMode?.rawValue,
+                    rate: tile.rate,
+                    videoAspect: tile.filePath != nil ? Double(tile.videoAspect) : nil
+                )
+            }
+            return ExportedTileState(
+                id: id,
+                filePath: nil,
+                muted: false,
+                zoom: 1.0,
+                panX: 0,
+                panY: 0,
+                fitMode: nil,
+                rate: globalRate,
+                videoAspect: nil
+            )
+        }
+
+        return MosaicPlayGridDocument(
+            type: MosaicPlayDocumentType.grid,
+            version: MosaicPlayDocumentType.currentVersion,
+            activePreset: activePreset?.rawValue,
+            globalFitMode: globalFitMode.rawValue,
+            gapPx: Double(gapPx),
+            globalRate: globalRate,
+            layout: exportedTree,
+            tiles: exportedTiles,
+            videoPool: videoPool.isEmpty ? nil : videoPool
+        )
+    }
+
+    private func loadRestoredGridTile(path: String, into tile: VideoTileController, state saved: ExportedTileState) {
+        bumpTileLoadEpoch(tile.id)
+        tile.loadVideo(path: path, muted: saved.muted, startPaused: false)
+        if let aspect = saved.videoAspect, aspect.isFinite, aspect > 0.05, aspect < 20.0 {
+            tile.videoAspect = CGFloat(aspect)
+        }
+        if saved.zoom.isFinite {
+            tile.zoom = min(max(CGFloat(saved.zoom), AppConstants.minZoom), AppConstants.maxZoom)
+        }
+        if saved.panX.isFinite { tile.panX = CGFloat(saved.panX) }
+        if saved.panY.isFinite { tile.panY = CGFloat(saved.panY) }
+        if let fmRaw = saved.fitMode, let fmVal = FitMode(rawValue: fmRaw) {
+            tile.fitMode = fmVal
+        } else {
+            tile.fitMode = nil
+        }
+        if saved.rate.isFinite && saved.rate >= 0.25 && saved.rate <= 4.0 {
+            tile.rate = saved.rate
+        } else {
+            tile.rate = globalRate
+        }
+        tile.updateVideoFrame()
+        tile.updateControlsUI()
+    }
+
+    @discardableResult
+    func applyImportedGrid(_ doc: MosaicPlayGridDocument, hasFFmpegOverride: Bool? = nil) throws -> GridImportOutcome {
+        let built = try doc.layout.toLayoutNode()
+        let newRoot = built.root
+        let savedIdByNewLeafId = built.savedIdByNewLeafId
+
+        cancelPendingImports(bumpEpoch: true)
+        cancelPendingShuffle()
+        cancelActiveInteractions()
+        if focusedTileId != nil {
+            exitFocusMode(announce: false)
+        }
+        closeLayoutsMenu()
+
+        for tile in tilesById.values {
+            tile.destroy()
+        }
+        tilesById.removeAll()
+        tileLoadEpochs.removeAll()
+        tilePlaybackEpochs.removeAll()
+        reservedTileRequests.removeAll()
+        selectedTileId = nil
+        hoveredTileId = nil
+        scrubbingTileId = nil
+        panningTileId = nil
+
+        rootNode = newRoot
+        activePreset = doc.activePreset.flatMap { LayoutPreset(rawValue: $0) }
+        globalFitMode = FitMode(rawValue: doc.globalFitMode) ?? .fill
+        gapPx = (doc.gapPx.isFinite && doc.gapPx > 0) ? 2 : 0
+        if doc.globalRate.isFinite && doc.globalRate >= 0.25 && doc.globalRate <= 4.0 {
+            globalRate = doc.globalRate
+        } else {
+            globalRate = 1.0
+        }
+
+        let newLeaves = BSPTree.collectLeaves(newRoot)
+        for id in newLeaves {
+            _ = createTile(id)
+        }
+        syncDividersWithTree()
+        layoutAll()
+
+        let tileStateById = Dictionary(uniqueKeysWithValues: doc.tiles.map { ($0.id, $0) })
+        let fm = FileManager.default
+        let hasFFmpeg = hasFFmpegOverride ?? (FFmpegTranscoder.locateFFmpeg() != nil)
+        var loadedCount = 0
+        var missingPaths: [String] = []
+        var ffmpegPendingTiles: [PendingFFmpegGridTile] = []
+        var restoredPool: [String] = []
+
+        for leafId in newLeaves {
+            guard let tile = tilesById[leafId],
+                  let savedId = savedIdByNewLeafId[leafId],
+                  let saved = tileStateById[savedId] else { continue }
+            guard let rawPath = saved.filePath, !rawPath.isEmpty else { continue }
+            let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+            guard fm.fileExists(atPath: path), MediaFiles.isSupportedVideoPath(path) else {
+                missingPaths.append(path)
+                continue
+            }
+            if MediaFiles.requiresFFmpeg(path) && !hasFFmpeg {
+                ffmpegPendingTiles.append(PendingFFmpegGridTile(leafId: leafId, path: path, state: saved))
+                continue
+            }
+
+            loadRestoredGridTile(path: path, into: tile, state: saved)
+            restoredPool.append(path)
+            loadedCount += 1
+        }
+
+        videoPool.removeAll()
+        if let savedPool = doc.videoPool {
+            let existingPool = savedPool
+                .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+                .filter { fm.fileExists(atPath: $0) && MediaFiles.isSupportedVideoPath($0) }
+            _ = addToVideoPool(existingPool)
+        }
+        _ = addToVideoPool(restoredPool)
+
+        globalPlaying = true
+        updateAllPlayback()
+        layoutAll()
+        for tile in tilesById.values { tile.updateControlsUI() }
+        updateToolbarHUD()
+        refreshHoverState()
+
+        return GridImportOutcome(
+            loadedCount: loadedCount,
+            missingPaths: missingPaths,
+            ffmpegPendingTiles: ffmpegPendingTiles
+        )
+    }
+
+    private func showFileAlert(title: String, message: String) {
+        guard !isSmokeTest else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        modalOpen = true
+        setCursorHidden(false)
+        alert.runModal()
+        modalOpen = false
+        lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+    }
+
+    private func presentOpenGridFFmpegAlert(
+        pendingTiles: [PendingFFmpegGridTile],
+        missingCount: Int,
+        capturedImportEpoch: UInt64
+    ) {
+        guard !isSmokeTest, !pendingTiles.isEmpty else { return }
+        var extSet = Set<String>()
+        for entry in pendingTiles {
+            let ext = ".\((entry.path as NSString).pathExtension.lowercased())"
+            if ext.count > 1 { extSet.insert(ext) }
+        }
+        let exts = extSet.sorted().joined(separator: ", ")
+        let count = pendingTiles.count
+        let verb = count == 1 ? "requires" : "require"
+        let noun = count == 1 ? "video" : "videos"
+        let extSuffix = exts.isEmpty ? "" : " (\(exts))"
+
+        var body = "\(count) \(noun) in this grid\(extSuffix) \(verb) FFmpeg to play. All other videos have been loaded."
+        if missingCount > 0 {
+            let mNoun = missingCount == 1 ? "video was" : "videos were"
+            body += "\n\n\(missingCount) \(mNoun) also not found at the saved path."
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        if let icon = appDelegate?.loadBundleAppIcon() {
+            alert.icon = icon
+        }
+        alert.messageText = "FFmpeg Needed"
+        alert.informativeText = body
+        alert.addButton(withTitle: "FFmpeg Support…")
+        alert.addButton(withTitle: "OK")
+
+        modalOpen = true
+        setCursorHidden(false)
+        let response = alert.runModal()
+        modalOpen = false
+        lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+        guard response == .alertFirstButtonReturn else { return }
+
+        let icon = appDelegate?.loadBundleAppIcon()
+        let taskId = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeImportTasks.removeValue(forKey: taskId) }
+            self.modalOpen = true
+            self.setCursorHidden(false)
+            let newlyConfigured = await FFmpegDialog.showAsync(missingFormatHint: exts.isEmpty ? nil : exts, appIcon: icon)
+            self.modalOpen = false
+            self.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+            guard newlyConfigured,
+                  !self.cleanedUp,
+                  !Task.isCancelled,
+                  self.importEpoch == capturedImportEpoch else {
+                return
+            }
+
+            var loadedPaths: [String] = []
+            for entry in pendingTiles {
+                guard let tile = self.tilesById[entry.leafId],
+                      tile.filePath == nil,
+                      FileManager.default.fileExists(atPath: entry.path) else {
+                    continue
+                }
+                self.loadRestoredGridTile(path: entry.path, into: tile, state: entry.state)
+                loadedPaths.append(entry.path)
+            }
+            if !loadedPaths.isEmpty {
+                _ = self.addToVideoPool(loadedPaths)
+                self.updateAllPlayback()
+                self.layoutAll()
+                self.updateToolbarHUD()
+                self.refreshHoverState()
+                self.showToast("FFmpeg configured — loading videos…")
+            }
+        }
+        activeImportTasks[taskId] = task
+    }
+
+    func presentExportSettingsPanel() {
+        let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: true)
+        let panel = NSSavePanel()
+        if let initialFrame {
+            panel.setFrame(initialFrame, display: false)
+        }
+        panel.title = "Export MosaicPlay Settings"
+        panel.prompt = "Export"
+        panel.nameFieldStringValue = "MosaicPlay Settings.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+
+        modalOpen = true
+        setCursorHidden(false)
+        let response = panel.runModal()
+        modalOpen = false
+        lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            let data = try MosaicPlayDocumentCodec.encode(exportSettingsDocument())
+            try data.write(to: url, options: .atomic)
+            showToast("Exported Settings")
+        } catch {
+            showFileAlert(title: "Could Not Export Settings", message: error.localizedDescription)
+        }
+    }
+
+    func presentImportSettingsPanel() {
+        let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: false)
+        let panel = NSOpenPanel()
+        if let initialFrame {
+            panel.setFrame(initialFrame, display: false)
+        }
+        panel.title = "Import MosaicPlay Settings"
+        panel.prompt = "Import"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+
+        modalOpen = true
+        setCursorHidden(false)
+        let response = panel.runModal()
+        modalOpen = false
+        lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            let data = try MosaicPlayDocumentCodec.readBoundedData(from: url)
+            let doc = try MosaicPlayDocumentCodec.decodeSettings(from: data)
+            applyImportedSettings(doc)
+        } catch {
+            showFileAlert(title: "Could Not Import Settings", message: error.localizedDescription)
+        }
+    }
+
+    func presentSaveGridPanel() {
+        let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: true)
+        let panel = NSSavePanel()
+        if let initialFrame {
+            panel.setFrame(initialFrame, display: false)
+        }
+        panel.title = "Save MosaicPlay Grid"
+        panel.prompt = "Save"
+        panel.nameFieldStringValue = "MosaicPlay Grid.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+
+        modalOpen = true
+        setCursorHidden(false)
+        let response = panel.runModal()
+        modalOpen = false
+        lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            let data = try MosaicPlayDocumentCodec.encode(exportGridDocument())
+            try data.write(to: url, options: .atomic)
+            showToast("Saved Grid")
+        } catch {
+            showFileAlert(title: "Could Not Save Grid", message: error.localizedDescription)
+        }
+    }
+
+    func presentOpenGridPanel() {
+        let initialFrame = seedDefaultFilePanelSizeIfNeeded(isSave: false)
+        let panel = NSOpenPanel()
+        if let initialFrame {
+            panel.setFrame(initialFrame, display: false)
+        }
+        panel.title = "Open MosaicPlay Grid"
+        panel.prompt = "Open"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+
+        modalOpen = true
+        setCursorHidden(false)
+        let response = panel.runModal()
+        modalOpen = false
+        lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            let data = try MosaicPlayDocumentCodec.readBoundedData(from: url)
+            let doc = try MosaicPlayDocumentCodec.decodeGrid(from: data)
+            let outcome = try applyImportedGrid(doc)
+            if !outcome.ffmpegPendingTiles.isEmpty {
+                presentOpenGridFFmpegAlert(
+                    pendingTiles: outcome.ffmpegPendingTiles,
+                    missingCount: outcome.missingPaths.count,
+                    capturedImportEpoch: importEpoch
+                )
+            } else if !outcome.missingPaths.isEmpty {
+                let n = outcome.missingPaths.count
+                showToast("Opened Grid • \(n) video\(n == 1 ? "" : "s") not found", duration: 3.4)
+            } else {
+                showToast("Opened Grid")
+            }
+        } catch {
+            showFileAlert(title: "Could Not Open Grid", message: error.localizedDescription)
         }
     }
 
@@ -2981,8 +3499,8 @@ final class MosaicWorkspaceController: NSObject,
             checks["sparkle_prompt_uses_comma_not_dash"] = false
         }
 
-        // 3b. Optional FFmpeg Support checks
-        checks["menu_file_has_ffmpeg_support"] = (fileSubmenu?.item(withTitle: "FFmpeg Video Support…") != nil)
+        // 3b. FFmpeg Support checks
+        checks["menu_file_has_ffmpeg_support"] = (fileSubmenu?.item(withTitle: "FFmpeg Support…") != nil)
         checks["media_native_extensions_recognized"] = (
             MediaFiles.isSupportedVideoPath("/tmp/a.mp4") && !MediaFiles.requiresFFmpeg("/tmp/a.mp4") &&
             MediaFiles.isSupportedVideoPath("/tmp/b.mov") && !MediaFiles.requiresFFmpeg("/tmp/b.mov") &&
@@ -4179,6 +4697,158 @@ final class MosaicWorkspaceController: NSObject,
             let matchedBundle = Bundle(url: fakeBundle)?.bundleIdentifier == AppConstants.bundleIdentifier
             try? FileManager.default.removeItem(at: fakeBundle)
             checks["move_to_apps_reveal_target_matches_bundle_id"] = matchedBundle
+
+            // 22d-7. Version 13.8: Export/Import Settings (layout order + window + Finder dialog sizes) & Save/Open Grid (JSON headers + missing files + FFmpeg pending tiles)
+            checks["file_menu_has_export_import_settings_and_grid"] = (
+                fileSubmenu?.item(withTitle: "Export Settings…") != nil &&
+                fileSubmenu?.item(withTitle: "Import Settings…") != nil &&
+                fileSubmenu?.item(withTitle: "Save Grid…") != nil &&
+                fileSubmenu?.item(withTitle: "Open Grid…") != nil
+            )
+
+            // Test Settings JSON round-trip including fileDialogs using an isolated UserDefaults suite
+            let suiteName = "com.mosaicplay.smoke.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+            let seededOpenRect = seedDefaultFilePanelSizeIfNeeded(isSave: false, defaults: testDefaults)
+            let seededSaveRect = seedDefaultFilePanelSizeIfNeeded(isSave: true, defaults: testDefaults)
+            let seededOnceOnly = (
+                seededOpenRect != nil &&
+                seededSaveRect != nil &&
+                seedDefaultFilePanelSizeIfNeeded(isSave: false, defaults: testDefaults) == nil &&
+                seedDefaultFilePanelSizeIfNeeded(isSave: true, defaults: testDefaults) == nil
+            )
+            checks["file_panel_default_max_size_seeds_once"] = seededOnceOnly
+
+            testDefaults.set(NSStringFromSize(NSSize(width: 910, height: 610)), forKey: Self.openPanelSizeDefaultsKey)
+            testDefaults.set(NSStringFromSize(NSSize(width: 920, height: 620)), forKey: Self.savePanelSizeDefaultsKey)
+            delegate.layoutOrderModel.move(preset: .centerStage, to: .twoCol)
+            mainWindow.setFrame(NSRect(x: mainVF.x + 50, y: mainVF.y + 50, width: 980, height: 620), display: false)
+            lastWindowedMaximized = false
+            lastWindowedFrame = SavedRect(x: Double(mainVF.x + 50), y: Double(mainVF.y + 50), w: 980, h: 620)
+            let settingsDoc = exportSettingsDocument(defaults: testDefaults)
+            let settingsData = try? MosaicPlayDocumentCodec.encode(settingsDoc)
+            delegate.layoutOrderModel.resetToDefault()
+            mainWindow.setFrame(NSRect(x: mainVF.x, y: mainVF.y, width: mainVF.w, height: mainVF.h), display: false)
+            testDefaults.removeObject(forKey: Self.openPanelSizeDefaultsKey)
+            testDefaults.removeObject(forKey: Self.savePanelSizeDefaultsKey)
+            testDefaults.removeObject(forKey: Self.openPanelSeededDefaultsKey)
+            testDefaults.removeObject(forKey: Self.savePanelSeededDefaultsKey)
+
+            var settingsRoundTripOk = false
+            var settingsWrongTypeRejected = false
+            if let sData = settingsData,
+               let decoded = try? MosaicPlayDocumentCodec.decodeSettings(from: sData) {
+                applyImportedSettings(decoded, defaults: testDefaults)
+                let restoredDialogs = readCurrentFileDialogSettings(defaults: testDefaults)
+                settingsRoundTripOk = (
+                    decoded.type == MosaicPlayDocumentType.settings &&
+                    decoded.version == 1 &&
+                    delegate.layoutOrderModel.orderedPresets.first == .centerStage &&
+                    abs(mainWindow.frame.width - 980) <= 2 &&
+                    abs(mainWindow.frame.height - 620) <= 2 &&
+                    abs((restoredDialogs?.openSize?.w ?? 0) - 910) <= 2 &&
+                    abs((restoredDialogs?.openSize?.h ?? 0) - 610) <= 2 &&
+                    abs((restoredDialogs?.saveSize?.w ?? 0) - 920) <= 2 &&
+                    abs((restoredDialogs?.saveSize?.h ?? 0) - 620) <= 2 &&
+                    testDefaults.bool(forKey: Self.openPanelSeededDefaultsKey) == true &&
+                    testDefaults.bool(forKey: Self.savePanelSeededDefaultsKey) == true
+                )
+                do {
+                    _ = try MosaicPlayDocumentCodec.decodeGrid(from: sData)
+                } catch MosaicPlayDocumentError.wrongDocumentType(let exp, let act) {
+                    settingsWrongTypeRejected = (exp == MosaicPlayDocumentType.grid && act == MosaicPlayDocumentType.settings)
+                } catch {}
+            }
+            delegate.layoutOrderModel.resetToDefault()
+            checks["settings_json_export_import_roundtrip"] = settingsRoundTripOk
+            checks["settings_json_rejected_by_grid_decoder"] = settingsWrongTypeRejected
+
+            // Test Grid JSON save/open round-trip + missing file + FFmpeg pending tile tracking
+            if let sampleClip = videoPaths.first {
+                let dummyMKV = FileManager.default.temporaryDirectory.appendingPathComponent("mp-grid-\(UUID().uuidString).mkv")
+                try? Data([0, 0, 0, 0]).write(to: dummyMKV)
+                defer { try? FileManager.default.removeItem(at: dummyMKV) }
+
+                applyPreset(.threeCol, announce: false)
+                clearAllVideos()
+                if let root = rootNode, root.kind == .split {
+                    root.ratio = 0.38
+                }
+                gapPx = 2
+                globalFitMode = .fit
+                globalRate = 1.5
+                layoutAll()
+                let gLeaves = BSPTree.collectLeaves(rootNode)
+                if gLeaves.count == 3, let g1 = tilesById[gLeaves[0]] {
+                    distributeVideos([sampleClip], targetTileId: g1.id)
+                    g1.muted = true; g1.player?.isMuted = true
+                    g1.zoom = 1.6
+                    g1.panX = 20
+                    g1.panY = -15
+                    g1.fitMode = .fill
+                    g1.rate = 1.25
+                    g1.updateVideoFrame()
+                }
+                var gridDoc = exportGridDocument()
+                if gridDoc.tiles.count >= 3 {
+                    gridDoc.tiles[1].filePath = "/tmp/mosaicplay-does-not-exist-\(UUID().uuidString).mp4"
+                    gridDoc.tiles[2].filePath = dummyMKV.path
+                }
+                var gridRoundTripOk = false
+                var gridWrongTypeRejected = false
+                if let gData = try? MosaicPlayDocumentCodec.encode(gridDoc) {
+                    do {
+                        _ = try MosaicPlayDocumentCodec.decodeSettings(from: gData)
+                    } catch MosaicPlayDocumentError.wrongDocumentType(let exp, let act) {
+                        gridWrongTypeRejected = (exp == MosaicPlayDocumentType.settings && act == MosaicPlayDocumentType.grid)
+                    } catch {}
+
+                    clearAllVideos()
+                    applyPreset(.twoCol, announce: false)
+                    gapPx = 0
+                    globalFitMode = .fill
+                    globalRate = 1.0
+                    if let decodedGrid = try? MosaicPlayDocumentCodec.decodeGrid(from: gData),
+                       let outcome = try? applyImportedGrid(decodedGrid, hasFFmpegOverride: false) {
+                        let restoredLeaves = BSPTree.collectLeaves(rootNode)
+                        let r1 = restoredLeaves.first.flatMap { tilesById[$0] }
+                        let r2 = restoredLeaves.dropFirst().first.flatMap { tilesById[$0] }
+                        let r3 = restoredLeaves.dropFirst(2).first.flatMap { tilesById[$0] }
+                        gridRoundTripOk = (
+                            decodedGrid.type == MosaicPlayDocumentType.grid &&
+                            decodedGrid.version == 1 &&
+                            restoredLeaves.count == 3 &&
+                            abs((rootNode?.ratio ?? 0) - 0.38) < 0.01 &&
+                            gapPx == 2 &&
+                            globalFitMode == .fit &&
+                            abs(globalRate - 1.5) < 0.01 &&
+                            outcome.loadedCount == 1 &&
+                            outcome.missingPaths.count == 1 &&
+                            outcome.ffmpegPendingTiles.count == 1 &&
+                            outcome.ffmpegPendingTiles.first?.path == URL(fileURLWithPath: dummyMKV.path).standardizedFileURL.path &&
+                            r1?.filePath == URL(fileURLWithPath: sampleClip).standardizedFileURL.path &&
+                            r1?.muted == true &&
+                            abs((r1?.zoom ?? 0) - 1.6) < 0.01 &&
+                            r1?.fitMode == .fill &&
+                            abs((r1?.rate ?? 0) - 1.25) < 0.01 &&
+                            r2?.filePath == nil &&
+                            r3?.filePath == nil
+                        )
+                    }
+                }
+                gapPx = 0
+                globalFitMode = .fill
+                globalRate = 1.0
+                clearAllVideos()
+                checks["grid_json_save_open_missing_and_ffmpeg_pending"] = gridRoundTripOk
+                checks["grid_json_rejected_by_settings_decoder"] = gridWrongTypeRejected
+            } else {
+                skipped.append(contentsOf: [
+                    "grid_json_save_open_missing_and_ffmpeg_pending",
+                    "grid_json_rejected_by_settings_decoder"
+                ])
+            }
         }
 
         // 22e. Restore 2 Columns before unplayable video check

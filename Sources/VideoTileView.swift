@@ -1061,7 +1061,7 @@ final class VideoTileController: NSObject {
                 self.updateControlsUI()
                 self.delegate?.tileDidFailToLoad(self.id)
                 self.delegate?.tileDidUpdateToolbar()
-                let hint = showFFmpegHint ? " — install optional FFmpeg or try another file" : ""
+                let hint = showFFmpegHint ? " — install FFmpeg or try another file" : ""
                 self.delegate?.tileDidShowToast("Can't play \(fileName)\(hint)")
             }
 

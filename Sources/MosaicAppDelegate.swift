@@ -215,8 +215,14 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         addItem(fileMenu, title: "Add Videos…", action: #selector(menuOpenFiles))
         addItem(fileMenu, title: "Open Folder of Videos…", action: #selector(menuOpenFolder))
         fileMenu.addItem(.separator())
+        addItem(fileMenu, title: "Save Grid…", action: #selector(menuSaveGrid))
+        addItem(fileMenu, title: "Open Grid…", action: #selector(menuOpenGrid))
+        fileMenu.addItem(.separator())
+        addItem(fileMenu, title: "Export Settings…", action: #selector(menuExportSettings))
+        addItem(fileMenu, title: "Import Settings…", action: #selector(menuImportSettings))
+        fileMenu.addItem(.separator())
         addItem(fileMenu, title: "Clear All Videos", action: #selector(menuClearAll))
-        addItem(fileMenu, title: "FFmpeg Video Support…", action: #selector(menuFFmpegSupport))
+        addItem(fileMenu, title: "FFmpeg Support…", action: #selector(menuFFmpegSupport))
         fileMenu.addItem(.separator())
         addItem(fileMenu, title: "Close Window", action: #selector(NSWindow.performClose(_:)), key: "w", target: nil)
         fileItem.submenu = fileMenu
@@ -360,6 +366,22 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func menuOpenFolder() {
         activeWorkspace?.wakeHUD()
         activeWorkspace?.openFilePicker(forTileId: nil, foldersOnly: true)
+    }
+    @objc private func menuSaveGrid() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.presentSaveGridPanel()
+    }
+    @objc private func menuOpenGrid() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.presentOpenGridPanel()
+    }
+    @objc private func menuExportSettings() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.presentExportSettingsPanel()
+    }
+    @objc private func menuImportSettings() {
+        activeWorkspace?.wakeHUD()
+        activeWorkspace?.presentImportSettingsPanel()
     }
     @objc private func menuClearAll() {
         activeWorkspace?.wakeHUD()

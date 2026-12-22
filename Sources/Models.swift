@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.7"
+    static let fallbackVersion = "13.8"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -927,5 +927,264 @@ enum MediaFiles {
         let m = total / 60
         let s = total % 60
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+// MARK: - Settings & Grid Export / Import JSON Documents
+
+enum MosaicPlayDocumentType {
+    static let settings = "mosaicplay-settings"
+    static let grid = "mosaicplay-grid"
+    static let currentVersion = 1
+    static let maxImportFileBytes = 10 * 1024 * 1024 // 10 MB safety cap
+}
+
+enum MosaicPlayDocumentError: LocalizedError {
+    case fileTooLarge
+    case unreadableFile
+    case invalidJSON
+    case wrongDocumentType(expected: String, actual: String?)
+    case unsupportedVersion(Int)
+    case invalidLayoutTree
+
+    var errorDescription: String? {
+        switch self {
+        case .fileTooLarge:
+            return "This file is too large to be a MosaicPlay JSON file."
+        case .unreadableFile:
+            return "MosaicPlay could not read the selected file."
+        case .invalidJSON:
+            return "The selected file is not a valid JSON file."
+        case .wrongDocumentType(let expected, let actual):
+            if expected == MosaicPlayDocumentType.settings && actual == MosaicPlayDocumentType.grid {
+                return "This is a MosaicPlay Grid file. Use File → Open Grid… instead."
+            }
+            if expected == MosaicPlayDocumentType.grid && actual == MosaicPlayDocumentType.settings {
+                return "This is a MosaicPlay Settings file. Use File → Import Settings… instead."
+            }
+            return expected == MosaicPlayDocumentType.settings
+                ? "This file is not a valid MosaicPlay Settings file."
+                : "This file is not a valid MosaicPlay Grid file."
+        case .unsupportedVersion(let v):
+            return "This file uses format version \(v), which is not supported by this version of MosaicPlay."
+        case .invalidLayoutTree:
+            return "This MosaicPlay Grid file contains an invalid layout structure."
+        }
+    }
+}
+
+private struct MosaicPlayJSONHeader: Decodable {
+    let type: String?
+    let version: Int?
+}
+
+struct ExportedWindowSettings: Codable, Sendable {
+    var isMaximized: Bool
+    var frame: SavedRect
+}
+
+struct SavedDialogSize: Codable, Sendable {
+    var w: Double
+    var h: Double
+}
+
+struct ExportedFileDialogSettings: Codable, Sendable {
+    var openSize: SavedDialogSize?
+    var saveSize: SavedDialogSize?
+}
+
+struct MosaicPlaySettingsDocument: Codable, Sendable {
+    var type: String = MosaicPlayDocumentType.settings
+    var version: Int = MosaicPlayDocumentType.currentVersion
+    var layoutOrder: [String]
+    var window: ExportedWindowSettings?
+    var fileDialogs: ExportedFileDialogSettings?
+}
+
+final class ExportedLayoutNode: Codable, @unchecked Sendable {
+    var kind: String // "leaf" | "split"
+    var id: String
+    var direction: String?
+    var ratio: Double?
+    var defaultRatio: Double?
+    var first: ExportedLayoutNode?
+    var second: ExportedLayoutNode?
+
+    init(
+        kind: String,
+        id: String,
+        direction: String? = nil,
+        ratio: Double? = nil,
+        defaultRatio: Double? = nil,
+        first: ExportedLayoutNode? = nil,
+        second: ExportedLayoutNode? = nil
+    ) {
+        self.kind = kind
+        self.id = id
+        self.direction = direction
+        self.ratio = ratio
+        self.defaultRatio = defaultRatio
+        self.first = first
+        self.second = second
+    }
+
+    static func fromLayoutNode(_ node: LayoutNode) -> ExportedLayoutNode {
+        if node.kind == .leaf {
+            return ExportedLayoutNode(kind: "leaf", id: node.id)
+        }
+        return ExportedLayoutNode(
+            kind: "split",
+            id: node.id,
+            direction: node.direction.rawValue,
+            ratio: Double(node.ratio),
+            defaultRatio: Double(node.defaultRatio),
+            first: node.first.map { fromLayoutNode($0) },
+            second: node.second.map { fromLayoutNode($0) }
+        )
+    }
+
+    @MainActor
+    func toLayoutNode() throws -> (root: LayoutNode, savedIdByNewLeafId: [String: String]) {
+        var seenLeafIds = Set<String>()
+        var savedIdByNewLeafId: [String: String] = [:]
+        var leafCount = 0
+
+        func build(_ n: ExportedLayoutNode, depth: Int) throws -> LayoutNode {
+            guard depth <= 32 else { throw MosaicPlayDocumentError.invalidLayoutTree }
+            if n.kind == "leaf" {
+                let cleanId = n.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanId.isEmpty, seenLeafIds.insert(cleanId).inserted else {
+                    throw MosaicPlayDocumentError.invalidLayoutTree
+                }
+                leafCount += 1
+                guard leafCount <= AppConstants.maxTiles else {
+                    throw MosaicPlayDocumentError.invalidLayoutTree
+                }
+                let freshId = BSPTree.nextId("tile")
+                savedIdByNewLeafId[freshId] = cleanId
+                return LayoutNode(leafId: freshId)
+            }
+            guard n.kind == "split",
+                  let dirRaw = n.direction,
+                  let dir = SplitDirection(rawValue: dirRaw),
+                  let f = n.first,
+                  let s = n.second else {
+                throw MosaicPlayDocumentError.invalidLayoutTree
+            }
+            let rawRatio = n.ratio ?? 0.5
+            let rawDefault = n.defaultRatio ?? rawRatio
+            let clampedRatio = rawRatio.isFinite
+                ? min(max(CGFloat(rawRatio), AppConstants.minRatio), AppConstants.maxRatio)
+                : 0.5
+            let clampedDefault = rawDefault.isFinite
+                ? min(max(CGFloat(rawDefault), AppConstants.minRatio), AppConstants.maxRatio)
+                : 0.5
+            let firstNode = try build(f, depth: depth + 1)
+            let secondNode = try build(s, depth: depth + 1)
+            return LayoutNode(
+                splitId: BSPTree.nextId("div"),
+                direction: dir,
+                ratio: clampedRatio,
+                first: firstNode,
+                second: secondNode,
+                defaultRatio: clampedDefault
+            )
+        }
+
+        let root = try build(self, depth: 0)
+        guard leafCount >= 1 else { throw MosaicPlayDocumentError.invalidLayoutTree }
+        return (root, savedIdByNewLeafId)
+    }
+}
+
+struct ExportedTileState: Codable, Sendable {
+    var id: String
+    var filePath: String?
+    var muted: Bool
+    var zoom: Double
+    var panX: Double
+    var panY: Double
+    var fitMode: String?
+    var rate: Float
+    var videoAspect: Double?
+}
+
+struct MosaicPlayGridDocument: Codable, Sendable {
+    var type: String = MosaicPlayDocumentType.grid
+    var version: Int = MosaicPlayDocumentType.currentVersion
+    var activePreset: String?
+    var globalFitMode: String
+    var gapPx: Double
+    var globalRate: Float
+    var layout: ExportedLayoutNode
+    var tiles: [ExportedTileState]
+    var videoPool: [String]?
+}
+
+struct PendingFFmpegGridTile: Sendable {
+    let leafId: String
+    let path: String
+    let state: ExportedTileState
+}
+
+struct GridImportOutcome: Sendable {
+    let loadedCount: Int
+    let missingPaths: [String]
+    let ffmpegPendingTiles: [PendingFFmpegGridTile]
+}
+
+enum MosaicPlayDocumentCodec {
+    static func encode<T: Encodable>(_ document: T) throws -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try enc.encode(document)
+    }
+
+    static func readBoundedData(from url: URL) throws -> Data {
+        if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let size = vals.fileSize,
+           size > MosaicPlayDocumentType.maxImportFileBytes {
+            throw MosaicPlayDocumentError.fileTooLarge
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            throw MosaicPlayDocumentError.unreadableFile
+        }
+        guard data.count <= MosaicPlayDocumentType.maxImportFileBytes else {
+            throw MosaicPlayDocumentError.fileTooLarge
+        }
+        return data
+    }
+
+    static func decodeSettings(from data: Data) throws -> MosaicPlaySettingsDocument {
+        try validateHeader(in: data, expectedType: MosaicPlayDocumentType.settings)
+        do {
+            return try JSONDecoder().decode(MosaicPlaySettingsDocument.self, from: data)
+        } catch {
+            throw MosaicPlayDocumentError.invalidJSON
+        }
+    }
+
+    static func decodeGrid(from data: Data) throws -> MosaicPlayGridDocument {
+        try validateHeader(in: data, expectedType: MosaicPlayDocumentType.grid)
+        do {
+            return try JSONDecoder().decode(MosaicPlayGridDocument.self, from: data)
+        } catch {
+            throw MosaicPlayDocumentError.invalidJSON
+        }
+    }
+
+    private static func validateHeader(in data: Data, expectedType: String) throws {
+        guard let header = try? JSONDecoder().decode(MosaicPlayJSONHeader.self, from: data) else {
+            throw MosaicPlayDocumentError.invalidJSON
+        }
+        guard let actualType = header.type, actualType == expectedType else {
+            throw MosaicPlayDocumentError.wrongDocumentType(expected: expectedType, actual: header.type)
+        }
+        guard let version = header.version else {
+            throw MosaicPlayDocumentError.invalidJSON
+        }
+        guard version == MosaicPlayDocumentType.currentVersion else {
+            throw MosaicPlayDocumentError.unsupportedVersion(version)
+        }
     }
 }

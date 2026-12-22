@@ -55,6 +55,11 @@ final class LayoutOrderModel {
         commitChange()
     }
 
+    func applyOrder(_ order: [LayoutPreset]) {
+        orderedPresets = LayoutOrderStore.sanitize(order.map(\.rawValue))
+        commitChange()
+    }
+
     private func commitChange() {
         if persistToDisk {
             LayoutOrderStore.save(orderedPresets)
