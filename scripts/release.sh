@@ -31,7 +31,7 @@ fi
 APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.9." >&2
+  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.10." >&2
   exit 1
 fi
 
@@ -71,7 +71,7 @@ echo "3/4 Generating Ed25519-signed appcast.xml for GitHub Release ${TAG}..."
   --account "$KEYCHAIN_ACCOUNT" \
   --maximum-deltas 0 \
   --download-url-prefix "https://github.com/${GITHUB_REPO}/releases/download/${TAG}/" \
-  --full-release-notes-url "https://github.com/${GITHUB_REPO}/releases/tag/${TAG}" \
+  --full-release-notes-url "https://github.com/${GITHUB_REPO}/releases" \
   --link "https://github.com/${GITHUB_REPO}" \
   "$STAGING_DIR"
 

@@ -8,9 +8,11 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     var workspaces: [MosaicWorkspaceController] = []
     weak var lastActiveWorkspace: MosaicWorkspaceController?
     let layoutOrderModel: LayoutOrderModel
+    let appIconModel: AppIconModel
     var updaterController: SPUStandardUpdaterController?
     var aboutWindow: NSWindow?
     var customizeLayoutsWindow: NSWindow?
+    var appIconWindow: NSWindow?
     var layoutMenuRef: NSMenu?
     var pendingStartupPaths: [String] = []
     var isSmokeTest: Bool = false
@@ -20,6 +22,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     init(isSmokeTest: Bool = false) {
         self.isSmokeTest = isSmokeTest
         self.layoutOrderModel = LayoutOrderModel(persistToDisk: !isSmokeTest)
+        self.appIconModel = AppIconModel(persistToDisk: !isSmokeTest, isSmokeTest: isSmokeTest)
         super.init()
         self.layoutOrderModel.onOrderChanged = { [weak self] in
             self?.handleLayoutOrderChanged()
@@ -62,7 +65,8 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        if MoveToApplicationsHelper.promptIfNeeded(appIcon: loadBundleAppIcon()) {
+        appIconModel.applySavedOnLaunch()
+        if MoveToApplicationsHelper.promptIfNeeded(appIcon: appIconModel.currentImage ?? loadBundleAppIcon()) {
             return
         }
         completeNormalStartup()
@@ -299,6 +303,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         addItem(appMenu, title: "About \(AppConstants.appName)", action: #selector(menuAbout))
         addItem(appMenu, title: "Check for Updates…", action: #selector(menuCheckForUpdates(_:)))
         addItem(appMenu, title: "Check for Updates on Launch", action: #selector(menuToggleCheckUpdatesOnLaunch))
+        addItem(appMenu, title: "App Icon…", action: #selector(menuAppIcon))
         appMenu.addItem(.separator())
         addItem(appMenu, title: "Hide \(AppConstants.appName)", action: #selector(NSApplication.hide(_:)), key: "h", target: NSApp)
         addItem(appMenu, title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), key: "h", mods: [.command, .option], target: NSApp)
@@ -466,6 +471,10 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         LaunchUpdateChecker.setCheckOnLaunchEnabled(next)
         activeWorkspace?.showToast(next ? "Check for Updates on Launch: On" : "Check for Updates on Launch: Off")
     }
+    @objc private func menuAppIcon() {
+        showAppIconWindow()
+    }
+
     @objc private func menuQuit() {
         for ws in workspaces {
             ws.cleanupResources(saveWindowPrefs: workspaces.count == 1 || ws === activeWorkspace)
@@ -673,7 +682,8 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         win.standardWindowButton(.zoomButton)?.isHidden = true
 
         let aboutView = AboutMosaicPlayView(
-            appIcon: loadBundleAppIcon(),
+            appIconModel: appIconModel,
+            fallbackIcon: loadBundleAppIcon(),
             appName: AppConstants.appName,
             versionText: "Version \(AppConstants.appVersion)",
             subtitleText: "Built with Google Antigravity"
@@ -724,6 +734,45 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         win.center()
 
         customizeLayoutsWindow = win
+        if !isSmokeTest {
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func showAppIconWindow() {
+        activeWorkspace?.closeLayoutsMenu()
+        activeWorkspace?.setCursorHidden(false)
+        if let existing = appIconWindow {
+            existing.center()
+            if !isSmokeTest { existing.makeKeyAndOrderFront(nil) }
+            return
+        }
+
+        let view = AppIconPickerView(model: appIconModel) { [weak self] in
+            self?.appIconWindow?.close()
+        }
+        let host = NSHostingView(rootView: view)
+        host.safeAreaRegions = []
+        let fit = host.fittingSize
+        let size = NSSize(width: 590, height: max(254, ceil(fit.height)))
+        host.frame = NSRect(origin: .zero, size: size)
+
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "App Icon"
+        win.delegate = self
+        win.appearance = NSAppearance(named: .vibrantDark)
+        win.isReleasedWhenClosed = false
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        win.standardWindowButton(.zoomButton)?.isHidden = true
+        win.contentView = host
+        win.center()
+
+        appIconWindow = win
         if !isSmokeTest {
             win.makeKeyAndOrderFront(nil)
         }

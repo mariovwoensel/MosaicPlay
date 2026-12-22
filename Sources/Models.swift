@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.9"
+    static let fallbackVersion = "13.10"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -66,7 +66,7 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case onePlusTwo        = "1+2"
     case onePlusFour       = "1+4"
     case twoByTwo          = "2x2"
-    // Default Layouts Menu (8)
+    // Default Layouts Menu (9)
     case onePlusTwoStacked = "1+2s"
     case twoRows           = "2row"
     case centerStage       = "center3"
@@ -75,6 +75,7 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case threeByTwo        = "3x2"
     case fourByTwo         = "4x2"
     case threeByThree      = "3x3"
+    case sixByTwo          = "6x2"
 
     static let defaultPreset: LayoutPreset = .twoCol
     static let defaultOrder: [LayoutPreset] = LayoutPreset.allCases
@@ -98,6 +99,8 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
             return 8
         case .threeByThree:
             return 9
+        case .sixByTwo:
+            return 12
         }
     }
 
@@ -117,6 +120,7 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         case .threeByTwo:        return "3×2 Grid"
         case .fourByTwo:         return "4×2 Grid"
         case .threeByThree:      return "3×3 Grid"
+        case .sixByTwo:          return "6×2 Grid"
         }
     }
 
@@ -214,6 +218,13 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
                 (0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
                 (0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (1.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
             ]
+        case .sixByTwo:
+            return [
+                (0, 0, 1.0 / 6.0, 0.5), (1.0 / 6.0, 0, 1.0 / 6.0, 0.5), (2.0 / 6.0, 0, 1.0 / 6.0, 0.5),
+                (3.0 / 6.0, 0, 1.0 / 6.0, 0.5), (4.0 / 6.0, 0, 1.0 / 6.0, 0.5), (5.0 / 6.0, 0, 1.0 / 6.0, 0.5),
+                (0, 0.5, 1.0 / 6.0, 0.5), (1.0 / 6.0, 0.5, 1.0 / 6.0, 0.5), (2.0 / 6.0, 0.5, 1.0 / 6.0, 0.5),
+                (3.0 / 6.0, 0.5, 1.0 / 6.0, 0.5), (4.0 / 6.0, 0.5, 1.0 / 6.0, 0.5), (5.0 / 6.0, 0.5, 1.0 / 6.0, 0.5)
+            ]
         }
     }
 
@@ -305,6 +316,17 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         case .threeByThree:
             let rows = splitRows(full, 3)
             out = splitCols(rows[0], 3) + splitCols(rows[1], 3) + splitCols(rows[2], 3)
+        case .sixByTwo:
+            let rows = splitRows(full, 2)
+            let colGap = min(gap, 1)
+            func splitCols6(_ r: CGRect) -> [CGRect] {
+                let avail = max(0, r.width - colGap * 5)
+                let cw = avail / 6
+                return (0..<6).map { i in
+                    CGRect(x: r.minX + CGFloat(i) * (cw + colGap), y: r.minY, width: cw, height: r.height)
+                }
+            }
+            out = splitCols6(rows[0]) + splitCols6(rows[1])
         }
         return out
     }
@@ -870,6 +892,23 @@ enum BSPTree {
                 second: makeSplit(.vertical, ratio: 0.5, first: makeRow3(), second: makeRow3(), defaultRatio: 0.5),
                 defaultRatio: 1.0 / 3.0
             )
+        case .sixByTwo:
+            func makeRow6() -> LayoutNode {
+                let left3 = makeSplit(
+                    .horizontal, ratio: 1.0 / 3.0,
+                    first: nextLeaf(),
+                    second: makeSplit(.horizontal, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5),
+                    defaultRatio: 1.0 / 3.0
+                )
+                let right3 = makeSplit(
+                    .horizontal, ratio: 1.0 / 3.0,
+                    first: nextLeaf(),
+                    second: makeSplit(.horizontal, ratio: 0.5, first: nextLeaf(), second: nextLeaf(), defaultRatio: 0.5),
+                    defaultRatio: 1.0 / 3.0
+                )
+                return makeSplit(.horizontal, ratio: 0.5, first: left3, second: right3, defaultRatio: 0.5)
+            }
+            return makeSplit(.vertical, ratio: 0.5, first: makeRow6(), second: makeRow6(), defaultRatio: 0.5)
         }
     }
 }
@@ -1163,6 +1202,121 @@ struct MosaicPlaySettingsDocument: Codable, Sendable {
     var window: ExportedWindowSettings?
     var fileDialogs: ExportedFileDialogSettings?
     var checkForUpdatesOnLaunch: Bool?
+    var appIcon: String? = nil
+}
+
+// MARK: - App Icon Selection (Option 1 Runtime + Option 3 Persistent Finder/Dock Icon)
+
+enum AppIconOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case graphiteBlue    = "graphite-blue"
+    case blueIndigoCoral = "blue-indigo-coral"
+    case oceanSky        = "ocean-sky"
+    case sunsetCinema    = "sunset-cinema"
+    case nordicAurora    = "nordic-aurora"
+
+    static let defaultOption: AppIconOption = .graphiteBlue
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .graphiteBlue:    return "Graphite & Blue"
+        case .blueIndigoCoral: return "Blue & Coral"
+        case .oceanSky:        return "Ocean & Sky"
+        case .sunsetCinema:    return "Sunset"
+        case .nordicAurora:    return "Aurora"
+        }
+    }
+
+    var resourceName: String {
+        "AppIcon-\(rawValue)"
+    }
+
+    @MainActor
+    func loadImage() -> NSImage? {
+        if let url = Bundle.main.url(forResource: resourceName, withExtension: "png"),
+           let data = try? Data(contentsOf: url),
+           let rep = NSBitmapImageRep(data: data) {
+            let pixelSize = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+            rep.size = pixelSize
+            let img = NSImage(size: pixelSize)
+            img.addRepresentation(rep)
+            return img
+        }
+        if self == .defaultOption,
+           let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: icnsURL) {
+            return img
+        }
+        return nil
+    }
+}
+
+enum AppIconStore {
+    static let defaultsKey = "MosaicPlayAppIconOption"
+
+    static func load(defaults: UserDefaults = .standard) -> AppIconOption {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let option = AppIconOption(rawValue: raw) else {
+            return .defaultOption
+        }
+        return option
+    }
+
+    static func save(_ option: AppIconOption, defaults: UserDefaults = .standard) {
+        if option == .defaultOption {
+            defaults.removeObject(forKey: defaultsKey)
+        } else {
+            defaults.set(option.rawValue, forKey: defaultsKey)
+        }
+    }
+
+    static func canPersistToBundle() -> Bool {
+        let bundleURL = Bundle.main.bundleURL
+        let path = bundleURL.path
+        guard bundleURL.pathExtension.lowercased() == "app" else { return false }
+        guard !path.contains("/AppTranslocation/") else { return false }
+        return FileManager.default.isWritableFile(atPath: path)
+    }
+
+    static func hasBundleCustomIcon() -> Bool {
+        let iconFile = (Bundle.main.bundlePath as NSString).appendingPathComponent("Icon\r")
+        return FileManager.default.fileExists(atPath: iconFile)
+    }
+
+    /// Applies Option 1 (live runtime Dock / Switcher / About icon) and Option 3 (persistent Finder & quit-state Dock icon via NSWorkspace.setIcon).
+    /// Returns true if the persistent Finder/Dock bundle icon was updated (or cleanly reset to default).
+    @MainActor
+    @discardableResult
+    static func apply(
+        _ option: AppIconOption,
+        persistToBundle: Bool = true,
+        isSmokeTest: Bool = false
+    ) -> Bool {
+        let image = option.loadImage()
+        if !isSmokeTest, let image {
+            NSApp.applicationIconImage = image
+        }
+
+        guard persistToBundle, !isSmokeTest, canPersistToBundle() else {
+            return false
+        }
+
+        let bundlePath = Bundle.main.bundlePath
+        let ok: Bool
+        if option == .defaultOption {
+            // Remove any hidden Icon\r file so the bundle returns to its clean default state
+            ok = NSWorkspace.shared.setIcon(nil, forFile: bundlePath, options: [])
+        } else if let image {
+            ok = NSWorkspace.shared.setIcon(image, forFile: bundlePath, options: [])
+        } else {
+            ok = false
+        }
+        if ok {
+            NSWorkspace.shared.noteFileSystemChanged(bundlePath)
+        }
+        return ok
+    }
 }
 
 final class ExportedLayoutNode: Codable, @unchecked Sendable {

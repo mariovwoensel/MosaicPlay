@@ -748,7 +748,7 @@ struct CustomizeLayoutsView: View {
                 .fill(Color.white.opacity(0.12))
                 .frame(height: 1)
 
-            // Two-Column Reorder Area: Top Bar (6) | Layouts Menu (8)
+            // Two-Column Reorder Area: Top Bar (6) | Layouts Menu (9)
             HStack(alignment: .top, spacing: 14) {
                 columnView(
                     title: "Top Bar (\(LayoutPreset.topBarCount))",
@@ -889,10 +889,227 @@ struct CustomizeLayoutsView: View {
     }
 }
 
+// MARK: - App Icon Picker State & View (SwiftUI)
+
+@MainActor
+@Observable
+final class AppIconModel {
+    var selectedIcon: AppIconOption
+    var hoveredIcon: AppIconOption? = nil
+    var persistedToBundle: Bool = true
+    var statusText: String = "Applied to Dock, Finder, and About window."
+    private let persistToDisk: Bool
+    private let isSmokeTest: Bool
+
+    init(persistToDisk: Bool = true, isSmokeTest: Bool = false) {
+        self.persistToDisk = persistToDisk
+        self.isSmokeTest = isSmokeTest
+        self.selectedIcon = persistToDisk ? AppIconStore.load() : .defaultOption
+    }
+
+    var currentImage: NSImage? {
+        selectedIcon.loadImage()
+    }
+
+    func applySavedOnLaunch() {
+        let saved = persistToDisk ? AppIconStore.load() : selectedIcon
+        selectedIcon = saved
+        if saved == .defaultOption {
+            if !isSmokeTest, let img = saved.loadImage() {
+                NSApp.applicationIconImage = img
+            }
+            persistedToBundle = true
+            statusText = "Using default icon in Dock, Finder, and About window."
+        } else {
+            // Always apply runtime icon; re-apply persistent bundle icon if missing (e.g. after a Sparkle update)
+            let needsBundleWrite = !AppIconStore.hasBundleCustomIcon()
+            let didPersist = AppIconStore.apply(saved, persistToBundle: needsBundleWrite, isSmokeTest: isSmokeTest)
+            persistedToBundle = needsBundleWrite ? didPersist : true
+            updateStatusText(for: saved, persisted: persistedToBundle)
+        }
+    }
+
+    func select(_ option: AppIconOption) {
+        selectedIcon = option
+        if persistToDisk {
+            AppIconStore.save(option)
+        }
+        let persisted = AppIconStore.apply(option, persistToBundle: true, isSmokeTest: isSmokeTest)
+        persistedToBundle = persisted
+        updateStatusText(for: option, persisted: persisted)
+    }
+
+    func resetToDefault() {
+        select(.defaultOption)
+    }
+
+    private func updateStatusText(for option: AppIconOption, persisted: Bool) {
+        if option == .defaultOption {
+            statusText = persisted || isSmokeTest
+                ? "Using default icon in Dock, Finder, and About window."
+                : "Using default icon while MosaicPlay is running."
+        } else if persisted {
+            statusText = "Applied to Dock, Finder, and About window."
+        } else {
+            statusText = "Applied while running (move to a writable folder to persist in Finder)."
+        }
+    }
+}
+
+struct AppIconPickerView: View {
+    let model: AppIconModel
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("App Icon")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                    Text("Choose how MosaicPlay appears in the Dock, Finder, and About window.")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.64))
+                }
+                Spacer()
+                if model.selectedIcon != .defaultOption {
+                    Button(action: { model.resetToDefault() }) {
+                        Text("Reset")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color.white.opacity(0.10))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+
+            // 5 Liquid Glass Icons Row
+            HStack(spacing: 12) {
+                ForEach(AppIconOption.allCases) { option in
+                    iconCard(option)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 18)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+
+            // Footer
+            HStack(spacing: 12) {
+                Text(model.statusText)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+                Spacer()
+                Button(action: onDone) {
+                    Text("Done")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: 0.95))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.18))
+        }
+        .frame(width: 590)
+        .background(.ultraThinMaterial)
+        .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private func iconCard(_ option: AppIconOption) -> some View {
+        let isSelected = (model.selectedIcon == option)
+        let isHovered = (model.hoveredIcon == option)
+
+        Button(action: { model.select(option) }) {
+            VStack(spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    if let img = option.loadImage() {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 80, height: 80)
+                    } else {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.white.opacity(0.10))
+                            .frame(width: 80, height: 80)
+                    }
+
+                    if isSelected {
+                        ZStack {
+                            Circle()
+                                .fill(Color(red: 10 / 255, green: 132 / 255, blue: 1.0))
+                                .frame(width: 20, height: 20)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .offset(x: 2, y: -2)
+                    }
+                }
+                .padding(6)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(isSelected
+                              ? Color(red: 10 / 255, green: 132 / 255, blue: 1.0, opacity: 0.22)
+                              : (isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.04)))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            isSelected
+                                ? Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255, opacity: 0.92)
+                                : Color.white.opacity(isHovered ? 0.24 : 0.10),
+                            lineWidth: isSelected ? 2 : 1
+                        )
+                )
+
+                Text(option.displayName)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .white : .white.opacity(0.80))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                model.hoveredIcon = option
+            } else if model.hoveredIcon == option {
+                model.hoveredIcon = nil
+            }
+        }
+    }
+}
+
 // MARK: - Native About Window View (SwiftUI)
 
 struct AboutMosaicPlayView: View {
-    let appIcon: NSImage?
+    let appIconModel: AppIconModel
+    let fallbackIcon: NSImage?
     let appName: String
     let versionText: String
     let subtitleText: String
@@ -900,7 +1117,7 @@ struct AboutMosaicPlayView: View {
     var body: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
-            if let icon = appIcon {
+            if let icon = appIconModel.currentImage ?? fallbackIcon {
                 Image(nsImage: icon)
                     .resizable()
                     .interpolation(.high)

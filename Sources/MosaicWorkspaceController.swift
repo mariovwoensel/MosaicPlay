@@ -826,6 +826,7 @@ final class MosaicWorkspaceController: NSObject,
         case .threeByTwo:        return NSSize(width: 480, height: 315)
         case .fourByTwo:         return NSSize(width: 540, height: 320)
         case .threeByThree:      return NSSize(width: 480, height: 360)
+        case .sixByTwo:          return NSSize(width: 600, height: 320)
         case nil:                return NSSize(width: 440, height: 270)
         }
     }
@@ -2263,7 +2264,8 @@ final class MosaicWorkspaceController: NSObject,
             fileDialogs: readCurrentFileDialogSettings(defaults: defaults),
             checkForUpdatesOnLaunch: defaults.object(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey) == nil
                 ? true
-                : defaults.bool(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey)
+                : defaults.bool(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey),
+            appIcon: appDelegate?.appIconModel.selectedIcon.rawValue
         )
     }
 
@@ -2306,6 +2308,13 @@ final class MosaicWorkspaceController: NSObject,
 
         if let checkLaunch = doc.checkForUpdatesOnLaunch, (!isSmokeTest || defaults !== UserDefaults.standard) {
             defaults.set(checkLaunch, forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey)
+        }
+
+        if let rawIcon = doc.appIcon, let option = AppIconOption(rawValue: rawIcon) {
+            if !isSmokeTest || defaults !== UserDefaults.standard {
+                AppIconStore.save(option, defaults: defaults)
+            }
+            appDelegate?.appIconModel.select(option)
         }
 
         updateToolbarHUD()
@@ -2696,7 +2705,7 @@ final class MosaicWorkspaceController: NSObject,
         }
         panel.title = saveAllWindows ? "Save All MosaicPlay Windows" : "Save MosaicPlay Grid"
         panel.prompt = "Save"
-        panel.nameFieldStringValue = saveAllWindows ? "MosaicPlay Windows.json" : "MosaicPlay Grid.json"
+        panel.nameFieldStringValue = "MosaicPlay Grid.json"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
 
@@ -3684,13 +3693,13 @@ final class MosaicWorkspaceController: NSObject,
         var checks: [String: Bool] = [:]
         var skipped: [String] = []
 
-        // 1. Default layout is 2 Columns (leftmost), 14 total presets (6 top bar + 8 dropdown)
+        // 1. Default layout is 2 Columns (leftmost), 15 total presets (6 top bar + 9 dropdown)
         checks["default_layout_is_2col"] = (activePreset == .twoCol && BSPTree.collectLeaves(rootNode).count == 2)
         checks["layout_2col_is_leftmost_preset"] = (LayoutPreset.defaultOrder.first == .twoCol)
-        checks["preset_count_is_14"] = (LayoutPreset.allCases.count == 14)
-        checks["topbar_has_6_presets_and_menu_has_8"] = (
+        checks["preset_count_is_15"] = (LayoutPreset.allCases.count == 15)
+        checks["topbar_has_6_presets_and_menu_has_9"] = (
             toolbarHUD.topBarPresets == [.twoCol, .threeCol, .fourCol, .onePlusTwo, .onePlusFour, .twoByTwo] &&
-            toolbarHUD.menuPresets == [.onePlusTwoStacked, .twoRows, .centerStage, .cinemaThree, .centerCockpit, .threeByTwo, .fourByTwo, .threeByThree]
+            toolbarHUD.menuPresets == [.onePlusTwoStacked, .twoRows, .centerStage, .cinemaThree, .centerCockpit, .threeByTwo, .fourByTwo, .threeByThree, .sixByTwo]
         )
 
         // 2. Menu Bar checks: Hide Others (⌥⌘H), New Window (⌘N), Window menu, About MosaicPlay
@@ -3755,6 +3764,23 @@ final class MosaicWorkspaceController: NSObject,
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             saveViewSnapshot(custContent, to: "\(snapDir)/customize_layouts_swiftui.png")
         }
+
+        // Test App Icon picker (Option 1 + Option 3, 5 icons, safe in smoke test without touching bundle)
+        let all5IconsLoaded = AppIconOption.allCases.count == 5 &&
+            AppIconOption.allCases.allSatisfy { $0.loadImage() != nil }
+        checks["app_icon_all_5_resources_loaded"] = all5IconsLoaded
+        checks["app_icon_menu_item_present"] = (appSubmenu?.item(withTitle: "App Icon…") != nil)
+        delegate.showAppIconWindow()
+        checks["app_icon_picker_window_created"] = (delegate.appIconWindow != nil && delegate.appIconWindow?.title == "App Icon")
+        if let snapDir = snapshotDir, let iconContent = delegate.appIconWindow?.contentView {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            saveViewSnapshot(iconContent, to: "\(snapDir)/app_icon_picker_swiftui.png")
+        }
+        delegate.appIconModel.select(.oceanSky)
+        let switchedToOcean = (delegate.appIconModel.selectedIcon == .oceanSky)
+        delegate.appIconModel.resetToDefault()
+        checks["app_icon_switch_and_reset_works"] = (switchedToOcean && delegate.appIconModel.selectedIcon == .graphiteBlue)
+        delegate.appIconWindow?.close()
         // Test live layout reordering syncs top bar + Layout menu and Reset restores default order
         delegate.layoutOrderModel.move(preset: .centerStage, to: .twoCol)
         let reorderedOk = (
@@ -5136,13 +5162,16 @@ final class MosaicWorkspaceController: NSObject,
             //        larger 56 pt progress bar, and multi-window Grid JSON save/open
             let r1p4 = LayoutPreset.onePlusFour.iconRects(inWidth: 26, height: 16, gap: 2)
             let r4c = LayoutPreset.fourCol.iconRects(inWidth: 26, height: 16, gap: 2)
+            let r6x2 = LayoutPreset.sixByTwo.iconRects(inWidth: 26, height: 16, gap: 2)
             checks["layout_icons_proportional_equal_subtiles"] = (
                 r1p4.count == 5 &&
                 abs(r1p4[1].width - r1p4[2].width) < 0.01 &&
                 abs(r1p4[3].width - r1p4[4].width) < 0.01 &&
                 abs(r1p4[1].height - r1p4[3].height) < 0.01 &&
                 r4c.count == 4 &&
-                r4c.allSatisfy { abs($0.width - r4c[0].width) < 0.01 }
+                r4c.allSatisfy { abs($0.width - r4c[0].width) < 0.01 } &&
+                r6x2.count == 12 &&
+                r6x2.allSatisfy { abs($0.width - r6x2[0].width) < 0.01 && abs($0.height - 7.0) < 0.01 }
             )
 
             let naturalSorted = MediaFiles.sortPathsNaturally(["/tmp/Video 10.mp4", "/tmp/Video 2.mp4", "/tmp/Video 1.mp4"])

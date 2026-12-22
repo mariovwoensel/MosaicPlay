@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.9}"
+APP_VERSION="${1:-13.10}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.9." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.10." >&2
   exit 1
 fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
@@ -127,8 +127,13 @@ for bin in \
   chmod 755 "$bin"
 done
 
-echo "4/5 Installing AppIcon.icns, Sparkle LICENSE, and Info.plist (Version ${APP_VERSION})..."
+echo "4/5 Installing AppIcon.icns, alternate AppIcon PNGs, Sparkle LICENSE, and Info.plist (Version ${APP_VERSION})..."
 cp "$BUILD_DIR/AppIcon.icns" "$STAGE_APP/Contents/Resources/AppIcon.icns"
+/usr/bin/sips -s dpiWidth 72 -s dpiHeight 72 -z 1024 1024 "$ROOT_DIR/icons/MosaicPlay 4.png" --out "$STAGE_APP/Contents/Resources/AppIcon-graphite-blue.png" >/dev/null
+/usr/bin/sips -s dpiWidth 72 -s dpiHeight 72 -z 1024 1024 "$ROOT_DIR/icons/MosaicPlay 5.png" --out "$STAGE_APP/Contents/Resources/AppIcon-blue-indigo-coral.png" >/dev/null
+/usr/bin/sips -s dpiWidth 72 -s dpiHeight 72 -z 1024 1024 "$ROOT_DIR/icons/MosaicPlay 6.png" --out "$STAGE_APP/Contents/Resources/AppIcon-ocean-sky.png" >/dev/null
+/usr/bin/sips -s dpiWidth 72 -s dpiHeight 72 -z 1024 1024 "$ROOT_DIR/icons/MosaicPlay 7.png" --out "$STAGE_APP/Contents/Resources/AppIcon-sunset-cinema.png" >/dev/null
+/usr/bin/sips -s dpiWidth 72 -s dpiHeight 72 -z 1024 1024 "$ROOT_DIR/icons/MosaicPlay 8.png" --out "$STAGE_APP/Contents/Resources/AppIcon-nordic-aurora.png" >/dev/null
 if [[ ! -f "$SPARKLE_DIR/LICENSE" ]]; then
   echo "ERROR: Sparkle LICENSE not found at $SPARKLE_DIR/LICENSE" >&2
   exit 1
