@@ -81,6 +81,7 @@ private enum TileUIFactory {
         btn.toolTip = tooltip
         btn.target = target
         btn.action = action
+        btn.refusesFirstResponder = true
         btn.wantsLayer = true
         btn.layer?.cornerRadius = 6
         return btn

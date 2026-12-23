@@ -176,10 +176,16 @@ final class MosaicWorkspaceController: NSObject,
     var videoPool: [String] = []
 
     // Focus mode state (S to toggle single-tile focus; defaults to Fit Whole Video)
+    struct SavedOtherWindowFocusState {
+        weak var workspace: MosaicWorkspaceController?
+        let wasGlobalPlaying: Bool
+        let focusedTileWasPaused: Bool?
+    }
     var focusedTileId: String? = nil
     var savedFocusStates: [String: SavedFocusTileState] = [:]
     var savedFocusGlobalPlaying: Bool = true
     var focusGlobalFitChanged: Bool = false
+    var savedOtherWindowsForFocus: [SavedOtherWindowFocusState] = []
 
     // Interaction state
     var selectedTileId: String?
@@ -197,6 +203,8 @@ final class MosaicWorkspaceController: NSObject,
     var cursorHidden: Bool = false
     var manualHideActive: Bool = false
     var manualHideMousePt: CGPoint = .zero
+    var awaitingCursorMoveAfterFullScreenSwitch: Bool = false
+    var fullScreenSwitchMousePt: CGPoint = .zero
     var lastMousePt: CGPoint = CGPoint(x: -1, y: -1)
     var lastMouseMoveTime: TimeInterval = Date().timeIntervalSinceReferenceDate
     var toastExpireTime: TimeInterval = 0
@@ -212,6 +220,7 @@ final class MosaicWorkspaceController: NSObject,
     var lastWindowedFrame: SavedRect?
     var lastWindowedMaximized: Bool = true
     var uiTimer: Timer?
+    var activeSpaceObserver: NSObjectProtocol?
     var cleanedUp: Bool = false
     var isSmokeTest: Bool = false
 
@@ -411,6 +420,19 @@ final class MosaicWorkspaceController: NSObject,
         }
         RunLoop.main.add(timer, forMode: .common)
         uiTimer = timer
+
+        if !isSmokeTest, activeSpaceObserver == nil {
+            activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.cleanedUp, self.isFullScreen else { return }
+                    self.armFullScreenSwipeQuietMode()
+                }
+            }
+        }
     }
 
     func syncLayoutOrder() {
@@ -671,6 +693,7 @@ final class MosaicWorkspaceController: NSObject,
         toolbarHUD.hasPool = videoPool.count > 1
         toolbarHUD.isFullScreen = isFullScreen
         toolbarHUD.isFloatingGrid = isFloatingGrid
+        appDelegate?.refreshDisplaySleepAssertion()
     }
 
     func setToolbarVisible(_ visible: Bool) {
@@ -979,6 +1002,20 @@ final class MosaicWorkspaceController: NSObject,
             target.play()
         }
 
+        // Pause videos across all other open MosaicPlay windows while Focus mode is active
+        savedOtherWindowsForFocus.removeAll()
+        if let others = appDelegate?.workspaces.filter({ $0 !== self }) {
+            for other in others {
+                let otherFocusPaused = other.focusedTileId.flatMap { other.tilesById[$0]?.individuallyPaused }
+                savedOtherWindowsForFocus.append(SavedOtherWindowFocusState(
+                    workspace: other,
+                    wasGlobalPlaying: other.globalPlaying,
+                    focusedTileWasPaused: otherFocusPaused
+                ))
+                other.applyGlobalPlaybackState(playing: false)
+            }
+        }
+
         layoutAll()
         target.updateVideoFrame()
         target.updateControlsUI()
@@ -1016,6 +1053,7 @@ final class MosaicWorkspaceController: NSObject,
         }
 
         updateAllPlayback()
+        restoreOtherWindowsPausedByFocus()
         layoutAll()
         for tile in tilesById.values {
             tile.updateVideoFrame()
@@ -1025,6 +1063,28 @@ final class MosaicWorkspaceController: NSObject,
 
         if announce {
             showToast("Returned to Grid")
+        }
+    }
+
+    func restoreOtherWindowsPausedByFocus() {
+        guard !savedOtherWindowsForFocus.isEmpty else { return }
+        let saved = savedOtherWindowsForFocus
+        savedOtherWindowsForFocus.removeAll()
+
+        let anotherWindowStillFocused = (appDelegate?.workspaces ?? []).contains {
+            $0 !== self && $0.focusedTileId != nil
+        }
+        guard !anotherWindowStillFocused else { return }
+
+        for entry in saved {
+            guard let other = entry.workspace, !other.cleanedUp else { continue }
+            if let wasFocusPaused = entry.focusedTileWasPaused {
+                if !wasFocusPaused && entry.wasGlobalPlaying {
+                    other.applyGlobalPlaybackState(playing: true, preserveIndividualPauses: true)
+                }
+            } else if entry.wasGlobalPlaying {
+                other.applyGlobalPlaybackState(playing: true, preserveIndividualPauses: true)
+            }
         }
     }
 
@@ -1200,23 +1260,82 @@ final class MosaicWorkspaceController: NSObject,
         updateToolbarHUD()
     }
 
-    func toggleGlobalPlayPause() {
+    func handleFocusedTilePlayPauseIfNeeded() -> Bool {
+        guard let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil else {
+            return false
+        }
+        if focused.isImage {
+            return true
+        }
+        playbackEpoch &+= 1
+        tilePlaybackEpochs[fid, default: 0] &+= 1
+        focused.individuallyPaused.toggle()
+        if !focused.individuallyPaused {
+            globalPlaying = true
+            focused.play()
+        } else {
+            focused.pause()
+        }
+        focused.updateControlsUI()
+        updateToolbarHUD()
+        showToast(focused.individuallyPaused ? "Paused" : "Playing")
+        return true
+    }
+
+    func isEffectivelyPlayingAnyVideo() -> Bool {
         if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
-            if focused.isImage {
-                return
-            }
+            return !focused.isImage && globalPlaying && !focused.individuallyPaused
+        }
+        let loadedVideos = loadedTiles.filter { !$0.isImage }
+        return globalPlaying && loadedVideos.contains { !$0.individuallyPaused }
+    }
+
+    func applyGlobalPlaybackState(playing: Bool, preserveIndividualPauses: Bool = false) {
+        if let fid = focusedTileId, let focused = tilesById[fid], focused.filePath != nil {
+            if focused.isImage { return }
             playbackEpoch &+= 1
             tilePlaybackEpochs[fid, default: 0] &+= 1
-            focused.individuallyPaused.toggle()
-            if !focused.individuallyPaused {
+            focused.individuallyPaused = !playing
+            if playing {
                 globalPlaying = true
                 focused.play()
             } else {
+                globalPlaying = false
                 focused.pause()
             }
             focused.updateControlsUI()
             updateToolbarHUD()
-            showToast(focused.individuallyPaused ? "Paused" : "Playing")
+            return
+        }
+
+        let loadedVideos = loadedTiles.filter { !$0.isImage }
+        guard !loadedVideos.isEmpty else {
+            globalPlaying = playing
+            updateToolbarHUD()
+            return
+        }
+
+        playbackEpoch &+= 1
+        if !playing {
+            globalPlaying = false
+        } else {
+            globalPlaying = true
+            if !preserveIndividualPauses {
+                for t in loadedVideos where t.individuallyPaused {
+                    t.individuallyPaused = false
+                    tilePlaybackEpochs[t.id, default: 0] &+= 1
+                }
+            }
+        }
+        updateAllPlayback()
+    }
+
+    func toggleGlobalPlayPause() {
+        if let appDelegate {
+            appDelegate.toggleGlobalPlayPauseAcrossWindows(originatingWorkspace: self)
+            return
+        }
+        if handleFocusedTilePlayPauseIfNeeded() {
             return
         }
         let loaded = loadedTiles
@@ -1228,21 +1347,9 @@ final class MosaicWorkspaceController: NSObject,
         if loadedVideos.isEmpty {
             return
         }
-        playbackEpoch &+= 1
-        let isEffectivelyPlaying = globalPlaying && loadedVideos.contains { !$0.individuallyPaused }
-        if isEffectivelyPlaying {
-            globalPlaying = false
-        } else {
-            globalPlaying = true
-            if loadedVideos.allSatisfy({ $0.individuallyPaused }) {
-                for t in loadedVideos {
-                    t.individuallyPaused = false
-                    tilePlaybackEpochs[t.id, default: 0] &+= 1
-                }
-            }
-        }
-        updateAllPlayback()
-        showToast(globalPlaying ? "Playing All" : "Paused All")
+        let targetPlaying = !isEffectivelyPlayingAnyVideo()
+        applyGlobalPlaybackState(playing: targetPlaying)
+        showToast(targetPlaying ? "Playing All" : "Paused All")
     }
 
     func toggleTilePlayPause(_ tileId: String) {
@@ -2265,7 +2372,8 @@ final class MosaicWorkspaceController: NSObject,
             checkForUpdatesOnLaunch: defaults.object(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey) == nil
                 ? true
                 : defaults.bool(forKey: LaunchUpdateChecker.checkOnLaunchDefaultsKey),
-            appIcon: appDelegate?.appIconModel.selectedIcon.rawValue
+            appIcon: appDelegate?.appIconModel.selectedIcon.rawValue,
+            keepDisplayAwake: appDelegate?.keepDisplayAwakeEnabled ?? DisplaySleepManager.isKeepAwakeEnabled(defaults: defaults)
         )
     }
 
@@ -2315,6 +2423,13 @@ final class MosaicWorkspaceController: NSObject,
                 AppIconStore.save(option, defaults: defaults)
             }
             appDelegate?.appIconModel.select(option)
+        }
+
+        if let keepAwake = doc.keepDisplayAwake {
+            if !isSmokeTest || defaults !== UserDefaults.standard {
+                DisplaySleepManager.setKeepAwakeEnabled(keepAwake, defaults: defaults)
+            }
+            appDelegate?.setKeepDisplayAwakeEnabled(keepAwake, persist: false)
         }
 
         updateToolbarHUD()
@@ -2505,6 +2620,7 @@ final class MosaicWorkspaceController: NSObject,
 
         globalPlaying = true
         updateAllPlayback()
+        restoreOtherWindowsPausedByFocus()
         layoutAll()
         for tile in tilesById.values { tile.updateControlsUI() }
         updateToolbarHUD()
@@ -2987,9 +3103,34 @@ final class MosaicWorkspaceController: NSObject,
 
     func wakeHUD() {
         manualHideActive = false
+        awaitingCursorMoveAfterFullScreenSwitch = false
         lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
         setCursorHidden(false)
         refreshHoverState()
+    }
+
+    func armFullScreenSwipeQuietMode(overrideWindowMousePt: NSPoint? = nil) {
+        guard isFullScreen, !loadedTiles.isEmpty, !layoutsMenuOpen, !modalOpen else { return }
+        if let mainWindow, let canvasView {
+            let winPt = overrideWindowMousePt ?? mainWindow.mouseLocationOutsideOfEventStream
+            let localPt = canvasView.convert(winPt, from: nil)
+            let tdPt = CGPoint(x: localPt.x, y: canvasView.bounds.height - localPt.y)
+            fullScreenSwitchMousePt = tdPt
+            lastMousePt = tdPt
+        }
+        awaitingCursorMoveAfterFullScreenSwitch = true
+
+        for tile in tilesById.values {
+            tile.applyHoverVisual(false)
+        }
+        hoveredTileId = nil
+
+        for div in dividersById.values {
+            div.updateAppearance(hovered: false, dragging: false)
+        }
+        hoveredDividerId = nil
+
+        setToolbarVisible(false)
     }
 
     func hideAllOverlaysImmediately(atTopDown tdPt: CGPoint) {
@@ -3066,12 +3207,24 @@ final class MosaicWorkspaceController: NSObject,
                 // macOS unhides setHiddenUntilMouseMoves on a 1px nudge; keep cursor synced until intentional wake (>4px)
                 NSCursor.setHiddenUntilMouseMoves(true)
             }
+        } else if awaitingCursorMoveAfterFullScreenSwitch {
+            if !isFullScreen || loadedTiles.isEmpty || layoutsMenuOpen || modalOpen {
+                awaitingCursorMoveAfterFullScreenSwitch = false
+            } else {
+                let moved = hypot(tdPt.x - fullScreenSwitchMousePt.x, tdPt.y - fullScreenSwitchMousePt.y)
+                if insideWindow && moved > 4 {
+                    awaitingCursorMoveAfterFullScreenSwitch = false
+                    lastMousePt = tdPt
+                    lastMouseMoveTime = now
+                }
+            }
         } else if insideWindow && (abs(tdPt.x - lastMousePt.x) > 0.5 || abs(tdPt.y - lastMousePt.y) > 0.5) {
             lastMousePt = tdPt
             lastMouseMoveTime = now
         }
 
         let loadedCount = loadedTiles.count
+        let overlaysSuppressed = manualHideActive || awaitingCursorMoveAfterFullScreenSwitch
 
         let overToolbar = toolbarVisible && insideWindow && (toolbarHost != nil) &&
             isPoint(localPt, in: toolbarHost!.frame, margin: 8)
@@ -3079,17 +3232,17 @@ final class MosaicWorkspaceController: NSObject,
             isPoint(localPt, in: updateBannerHost!.frame, margin: 6)
         let overLayoutsMenu = layoutsMenuOpen && insideWindow && (layoutsMenuHost != nil) &&
             isPoint(localPt, in: layoutsMenuHost!.frame, margin: 6)
-        let overTileControls = !manualHideActive && insideWindow && !overToolbar && !overLayoutsMenu && !overUpdateBanner &&
+        let overTileControls = !overlaysSuppressed && insideWindow && !overToolbar && !overLayoutsMenu && !overUpdateBanner &&
             isPointOverActiveTileControls(tdPt)
         let overAnyControl = overToolbar || overUpdateBanner || overLayoutsMenu || overTileControls
 
         // Never hide controls, cursor, or tooltips while the cursor is resting on them or while Layouts menu is open
-        if (overAnyControl || layoutsMenuOpen) && !manualHideActive {
+        if (overAnyControl || layoutsMenuOpen) && !overlaysSuppressed {
             lastMouseMoveTime = now
         }
 
         let idleElapsed = now - lastMouseMoveTime
-        let isIdleHidden = manualHideActive || (
+        let isIdleHidden = overlaysSuppressed || (
             !overAnyControl && !layoutsMenuOpen && loadedCount > 0 && globalPlaying && !hudPinned &&
             !modalOpen && activeDividerDrag == nil && scrubbingTileId == nil &&
             panningTileId == nil && idleElapsed > AppConstants.autoHideDelay
@@ -3134,12 +3287,12 @@ final class MosaicWorkspaceController: NSObject,
         let nearTop = insideWindow && tdPt.y <= 92
         let shouldShowToolbar: Bool
         if isFloatingGrid {
-            shouldShowToolbar = !manualHideActive && (
+            shouldShowToolbar = !overlaysSuppressed && (
                 overToolbar || loadedCount == 0 || hudPinned || !globalPlaying ||
                 (insideWindow && !isIdleHidden)
             )
         } else {
-            shouldShowToolbar = !manualHideActive && (
+            shouldShowToolbar = !overlaysSuppressed && (
                 layoutsMenuOpen || loadedCount == 0 || hudPinned || !globalPlaying ||
                 (appActive && (
                     overToolbar ||
@@ -3153,7 +3306,7 @@ final class MosaicWorkspaceController: NSObject,
         }
 
         // Hide cursor at the exact same moment as the progress bar & hover controls
-        let shouldHideCursor = isIdleHidden && !overAnyControl && !layoutsMenuOpen && insideWindow && appActive && !toolbarVisible
+        let shouldHideCursor = isIdleHidden && !awaitingCursorMoveAfterFullScreenSwitch && !overAnyControl && !layoutsMenuOpen && insideWindow && appActive && !toolbarVisible
         setCursorHidden(shouldHideCursor)
 
         if let toastHost, !toastHost.isHidden, now > toastExpireTime, activeDividerDrag == nil {
@@ -3165,11 +3318,19 @@ final class MosaicWorkspaceController: NSObject,
     // MARK: - MosaicCanvasDelegate
 
     func canvasMouseMoved() {
-        if manualHideActive { refreshHoverState() } else { wakeHUD() }
+        if manualHideActive || awaitingCursorMoveAfterFullScreenSwitch {
+            refreshHoverState()
+        } else {
+            wakeHUD()
+        }
     }
 
     func canvasMouseEntered() {
-        if manualHideActive { refreshHoverState() } else { wakeHUD() }
+        if manualHideActive || awaitingCursorMoveAfterFullScreenSwitch {
+            refreshHoverState()
+        } else {
+            wakeHUD()
+        }
     }
 
     func canvasMouseExited() {
@@ -3589,6 +3750,7 @@ final class MosaicWorkspaceController: NSObject,
     func windowDidExitFullScreen(_ notification: Notification) {
         transitioningFullScreen = false
         isFullScreen = false
+        awaitingCursorMoveAfterFullScreenSwitch = false
         layoutAll()
         updateToolbarHUD()
         captureCurrentWindowFrame()
@@ -3600,17 +3762,30 @@ final class MosaicWorkspaceController: NSObject,
 
     func windowDidBecomeKey(_ notification: Notification) {
         appDelegate?.workspaceDidBecomeActive(self)
+        if isFullScreen {
+            armFullScreenSwipeQuietMode()
+        }
     }
 
     func windowDidBecomeMain(_ notification: Notification) {
         appDelegate?.workspaceDidBecomeActive(self)
     }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        appDelegate?.refreshDisplaySleepAssertion()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        appDelegate?.refreshDisplaySleepAssertion()
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         setCursorHidden(false)
         manualHideActive = false
         cancelActiveInteractions()
-        if !isFloatingGrid {
+        if isFullScreen {
+            armFullScreenSwipeQuietMode()
+        } else if !isFloatingGrid {
             if let prev = hoveredTileId {
                 hoveredTileId = nil
                 tilesById[prev]?.applyHoverVisual(false)
@@ -3652,6 +3827,10 @@ final class MosaicWorkspaceController: NSObject,
         }
         uiTimer?.invalidate()
         uiTimer = nil
+        if let activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver)
+            self.activeSpaceObserver = nil
+        }
         for tile in tilesById.values {
             tile.unloadVideo()
         }
@@ -4335,7 +4514,15 @@ final class MosaicWorkspaceController: NSObject,
             let pausedBefore = !toolbarHUD.isPlaying
             toggleGlobalPlayPause()
             let resumedInOnePress = (toolbarHUD.isPlaying && globalPlaying && loadedTiles.allSatisfy { !$0.individuallyPaused })
-            checks["single_press_play_after_individual_pauses"] = (pausedBefore && resumedInOnePress)
+
+            // Pausing only ONE tile, then Pause All -> Play All must resume ALL tiles (including the individually paused one)
+            if let firstTile = loadedTiles.first {
+                toggleTilePlayPause(firstTile.id)
+                toggleGlobalPlayPause() // Paused All
+                toggleGlobalPlayPause() // Playing All
+            }
+            let playAllClearsSingleTilePause = (toolbarHUD.isPlaying && globalPlaying && loadedTiles.allSatisfy { !$0.individuallyPaused })
+            checks["single_press_play_after_individual_pauses"] = (pausedBefore && resumedInOnePress && playAllClearsSingleTilePause)
             applyPreset(.onePlusFour, announce: false)
         } else {
             skipped.append("single_press_play_after_individual_pauses")
@@ -5320,6 +5507,83 @@ final class MosaicWorkspaceController: NSObject,
                     delegate.workspaceDidClose(win2)
                 }
                 checks["multi_window_grid_json_export_and_restore"] = multiWinOk
+
+                // Keep Display Awake: default On, Menu Bar toggle present, active only when media is loaded
+                let viewSubmenu = NSApp.mainMenu?.item(withTitle: "View")?.submenu
+                let keepAwakeItem = viewSubmenu?.item(withTitle: "Keep Display Awake")
+                clearAllMedia()
+                let sleepAllowedWhenEmpty = !delegate.displaySleepController.isPreventingSleep
+                distributeVideos([testPhoto1.path], targetTileId: nil)
+                let sleepPreventedForPhoto = (delegate.keepDisplayAwakeEnabled && delegate.displaySleepController.isPreventingSleep)
+                delegate.setKeepDisplayAwakeEnabled(false, persist: false)
+                let sleepAllowedWhenDisabled = !delegate.displaySleepController.isPreventingSleep
+                delegate.setKeepDisplayAwakeEnabled(true, persist: false)
+                let sleepPreventedAgain = delegate.displaySleepController.isPreventingSleep
+                clearAllMedia()
+                let sleepReleasedAfterClear = !delegate.displaySleepController.isPreventingSleep
+                checks["keep_display_awake_default_on_tracks_media_and_toggle"] = (
+                    keepAwakeItem != nil &&
+                    sleepAllowedWhenEmpty &&
+                    sleepPreventedForPhoto &&
+                    sleepAllowedWhenDisabled &&
+                    sleepPreventedAgain &&
+                    sleepReleasedAfterClear
+                )
+
+                // Multi-window Play / Pause All pauses and resumes videos across all open windows
+                if let sampleClip = videoPaths.first {
+                    clearAllMedia()
+                    globalPlaying = true
+                    distributeVideos([sampleClip], targetTileId: nil)
+                    let playWin2 = delegate.openNewWindow(withPaths: [sampleClip], activate: false)
+                    playWin2.globalPlaying = true
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                    toggleGlobalPlayPause()
+                    let pausedBoth = (!globalPlaying && !playWin2.globalPlaying)
+                    toggleGlobalPlayPause()
+                    let resumedBoth = (globalPlaying && playWin2.globalPlaying)
+
+                    // Entering Focus mode in Window 1 pauses Window 2; exiting Focus mode restores Window 2
+                    let focusTile1 = BSPTree.collectLeaves(rootNode).first { tilesById[$0]?.filePath != nil }
+                    var focusPausedWin2 = false
+                    var focusRestoredWin2 = false
+                    if let fId = focusTile1 {
+                        enterFocusMode(tileId: fId)
+                        focusPausedWin2 = (globalPlaying && !playWin2.globalPlaying)
+                        exitFocusMode(announce: false)
+                        focusRestoredWin2 = playWin2.globalPlaying
+                    }
+                    delegate.workspaceDidClose(playWin2)
+                    checks["multi_window_play_pause_controls_all_windows"] = (pausedBoth && resumedBoth)
+                    checks["multi_window_focus_pauses_and_restores_other_windows"] = (focusPausedWin2 && focusRestoredWin2)
+
+                    // Full-screen swipe quiet mode: progress bar, hover controls & top bar stay hidden until cursor moves
+                    if let firstTileId = BSPTree.collectLeaves(rootNode).first,
+                       let firstTile = tilesById[firstTileId] {
+                        let canvasH = canvasView.bounds.height
+                        let restPt = NSPoint(x: 180, y: canvasH - 40) // near top AND inside tile 1
+                        isFullScreen = true
+                        armFullScreenSwipeQuietMode(overrideWindowMousePt: restPt)
+                        let hiddenOnSwipe = (!toolbarVisible && hoveredTileId == nil && firstTile.hoverTopBar.isHidden && firstTile.hoverBottomBar.isHidden)
+                        // Stationary refresh & tiny 1px jitter must NOT reveal overlays
+                        refreshHoverState(overrideWindowMousePt: NSPoint(x: restPt.x + 1, y: restPt.y), forceAppActive: true)
+                        let stayedHiddenBeforeMove = (!toolbarVisible && hoveredTileId == nil && firstTile.hoverBottomBar.isHidden && awaitingCursorMoveAfterFullScreenSwitch)
+                        // Actual cursor movement (> 4px) reveals top bar + hover controls + progress bar
+                        refreshHoverState(overrideWindowMousePt: NSPoint(x: restPt.x + 24, y: restPt.y), forceAppActive: true)
+                        let revealedAfterMove = (!awaitingCursorMoveAfterFullScreenSwitch && toolbarVisible && hoveredTileId == firstTileId && !firstTile.hoverBottomBar.isHidden)
+                        isFullScreen = false
+                        awaitingCursorMoveAfterFullScreenSwitch = false
+                        checks["fullscreen_swipe_keeps_hud_hidden_until_cursor_moves"] = (hiddenOnSwipe && stayedHiddenBeforeMove && revealedAfterMove)
+                    } else {
+                        checks["fullscreen_swipe_keeps_hud_hidden_until_cursor_moves"] = false
+                    }
+                } else {
+                    skipped.append(contentsOf: [
+                        "multi_window_play_pause_controls_all_windows",
+                        "multi_window_focus_pauses_and_restores_other_windows",
+                        "fullscreen_swipe_keeps_hud_hidden_until_cursor_moves"
+                    ])
+                }
                 clearAllMedia()
             } else {
                 checks["static_photo_tile_loads_with_clean_hover_bar"] = false

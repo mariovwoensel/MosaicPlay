@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.10}"
+APP_VERSION="${1:-13.11}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.10." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.11." >&2
   exit 1
 fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
@@ -67,6 +67,7 @@ TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   -framework AVFoundation \
   -framework CoreMedia \
   -framework ImageIO \
+  -framework IOKit \
   -framework QuartzCore \
   -framework UniformTypeIdentifiers \
   -framework Sparkle \

@@ -31,7 +31,7 @@ fi
 APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.10." >&2
+  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.11." >&2
   exit 1
 fi
 

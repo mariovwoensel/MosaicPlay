@@ -1,11 +1,12 @@
 import AppKit
 import Foundation
+import IOKit.pwr_mgt
 import UniformTypeIdentifiers
 
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.10"
+    static let fallbackVersion = "13.11"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -1203,6 +1204,62 @@ struct MosaicPlaySettingsDocument: Codable, Sendable {
     var fileDialogs: ExportedFileDialogSettings?
     var checkForUpdatesOnLaunch: Bool?
     var appIcon: String? = nil
+    var keepDisplayAwake: Bool? = nil
+}
+
+// MARK: - Keep Display Awake (IOKit Power Management)
+
+enum DisplaySleepManager {
+    static let defaultsKey = "MosaicPlayKeepDisplayAwake"
+
+    static func isKeepAwakeEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: defaultsKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: defaultsKey)
+    }
+
+    static func setKeepAwakeEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: defaultsKey)
+    }
+}
+
+@MainActor
+final class DisplaySleepController {
+    private var assertionID: IOPMAssertionID = 0
+    private(set) var isPreventingSleep: Bool = false
+
+    func setPreventSleep(_ shouldPrevent: Bool, isSmokeTest: Bool) {
+        if isSmokeTest {
+            isPreventingSleep = shouldPrevent
+            return
+        }
+        if shouldPrevent {
+            guard !isPreventingSleep else { return }
+            var id: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "MosaicPlay viewing media" as CFString,
+                &id
+            )
+            if result == kIOReturnSuccess {
+                assertionID = id
+                isPreventingSleep = true
+            }
+        } else {
+            releaseImmediately()
+        }
+    }
+
+    func releaseImmediately() {
+        guard isPreventingSleep else { return }
+        if assertionID != 0 {
+            IOPMAssertionRelease(assertionID)
+            assertionID = 0
+        }
+        isPreventingSleep = false
+    }
 }
 
 // MARK: - App Icon Selection (Option 1 Runtime + Option 3 Persistent Finder/Dock Icon)

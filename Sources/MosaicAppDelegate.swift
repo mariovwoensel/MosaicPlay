@@ -9,6 +9,8 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     weak var lastActiveWorkspace: MosaicWorkspaceController?
     let layoutOrderModel: LayoutOrderModel
     let appIconModel: AppIconModel
+    let displaySleepController = DisplaySleepController()
+    var keepDisplayAwakeEnabled: Bool
     var updaterController: SPUStandardUpdaterController?
     var aboutWindow: NSWindow?
     var customizeLayoutsWindow: NSWindow?
@@ -23,6 +25,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         self.isSmokeTest = isSmokeTest
         self.layoutOrderModel = LayoutOrderModel(persistToDisk: !isSmokeTest)
         self.appIconModel = AppIconModel(persistToDisk: !isSmokeTest, isSmokeTest: isSmokeTest)
+        self.keepDisplayAwakeEnabled = isSmokeTest ? true : DisplaySleepManager.isKeepAwakeEnabled()
         super.init()
         self.layoutOrderModel.onOrderChanged = { [weak self] in
             self?.handleLayoutOrderChanged()
@@ -111,6 +114,35 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    func applicationDidHide(_ notification: Notification) {
+        refreshDisplaySleepAssertion()
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        refreshDisplaySleepAssertion()
+    }
+
+    func refreshDisplaySleepAssertion() {
+        let hasVisibleMedia: Bool
+        if isSmokeTest {
+            hasVisibleMedia = workspaces.contains { !$0.cleanedUp && !$0.loadedTiles.isEmpty }
+        } else {
+            hasVisibleMedia = !NSApp.isHidden && workspaces.contains { ws in
+                guard !ws.cleanedUp, !ws.loadedTiles.isEmpty, let win = ws.mainWindow else { return false }
+                return win.isVisible && !win.isMiniaturized
+            }
+        }
+        displaySleepController.setPreventSleep(keepDisplayAwakeEnabled && hasVisibleMedia, isSmokeTest: isSmokeTest)
+    }
+
+    func setKeepDisplayAwakeEnabled(_ enabled: Bool, persist: Bool = true) {
+        keepDisplayAwakeEnabled = enabled
+        if persist && !isSmokeTest {
+            DisplaySleepManager.setKeepAwakeEnabled(enabled)
+        }
+        refreshDisplaySleepAssertion()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         let paths = urls.map { $0.path }
         guard !paths.isEmpty else { return }
@@ -144,6 +176,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        displaySleepController.releaseImmediately()
         for ws in workspaces {
             ws.cleanupResources(saveWindowPrefs: workspaces.count == 1 || ws === activeWorkspace)
         }
@@ -252,14 +285,45 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return (entries.count, totalLoaded, allMissing, pendingByWS)
     }
 
+    func toggleGlobalPlayPauseAcrossWindows(originatingWorkspace: MosaicWorkspaceController) {
+        let targets = workspaces.contains(where: { $0 === originatingWorkspace })
+            ? workspaces
+            : [originatingWorkspace] + workspaces
+
+        // If the active window is focused on a single video tile, keep single-tile Focus toggle behavior
+        if originatingWorkspace.handleFocusedTilePlayPauseIfNeeded() {
+            return
+        }
+
+        let hasAnyMedia = targets.contains { !$0.loadedTiles.isEmpty }
+        if !hasAnyMedia {
+            originatingWorkspace.openFilePicker(forTileId: nil, kind: .allMedia)
+            return
+        }
+
+        let hasAnyVideo = targets.contains { ws in ws.loadedTiles.contains { !$0.isImage } }
+        if !hasAnyVideo {
+            return
+        }
+
+        let anyPlaying = targets.contains { $0.isEffectivelyPlayingAnyVideo() }
+        let targetPlaying = !anyPlaying
+        for ws in targets {
+            ws.applyGlobalPlaybackState(playing: targetPlaying)
+        }
+        originatingWorkspace.showToast(targetPlaying ? "Playing All" : "Paused All")
+    }
+
     func workspaceDidClose(_ ws: MosaicWorkspaceController) {
         let wasLast = (workspaces.count <= 1)
+        ws.restoreOtherWindowsPausedByFocus()
         ws.cleanupResources(saveWindowPrefs: wasLast)
         workspaces.removeAll { $0 === ws }
         if lastActiveWorkspace === ws {
             lastActiveWorkspace = workspaces.last
         }
         updateWindowTitles()
+        refreshDisplaySleepAssertion()
 
         // Quit when the last remaining MosaicPlay workspace window is closed
         if workspaces.isEmpty && !isSmokeTest {
@@ -370,6 +434,8 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         addItem(viewMenu, title: "Toggle Floating Grid (P)", action: #selector(menuToggleFloatingGrid))
         addItem(viewMenu, title: "Toggle Fullscreen (F)", action: #selector(menuToggleFullScreen))
         addItem(viewMenu, title: "Pin / Auto-Hide Toolbar (T)", action: #selector(menuPinHUD))
+        viewMenu.addItem(.separator())
+        addItem(viewMenu, title: "Keep Display Awake", action: #selector(menuToggleKeepDisplayAwake))
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
@@ -443,6 +509,10 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             menuItem.state = LaunchUpdateChecker.isCheckOnLaunchEnabled ? .on : .off
             return true
         }
+        if menuItem.action == #selector(menuToggleKeepDisplayAwake) {
+            menuItem.state = keepDisplayAwakeEnabled ? .on : .off
+            return true
+        }
         if menuItem.action == #selector(menuSelectPreset(_:)),
            let raw = menuItem.representedObject as? String {
             menuItem.state = (activeWorkspace?.activePreset?.rawValue == raw) ? .on : .off
@@ -475,7 +545,14 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         showAppIconWindow()
     }
 
+    @objc private func menuToggleKeepDisplayAwake() {
+        let next = !keepDisplayAwakeEnabled
+        setKeepDisplayAwakeEnabled(next, persist: true)
+        activeWorkspace?.showToast(next ? "Keep Display Awake: On" : "Keep Display Awake: Off")
+    }
+
     @objc private func menuQuit() {
+        displaySleepController.releaseImmediately()
         for ws in workspaces {
             ws.cleanupResources(saveWindowPrefs: workspaces.count == 1 || ws === activeWorkspace)
         }
