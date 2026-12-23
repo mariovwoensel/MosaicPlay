@@ -483,21 +483,6 @@ enum FFmpegTranscoder {
         return false
     }
 
-    static func cachedPlayableURL(for sourcePath: String) -> URL? {
-        FFmpegCacheRegistry.shared.withCacheLock {
-            let url = cacheDirectory.appendingPathComponent("\(cacheKey(for: sourcePath)).mp4")
-            let fm = FileManager.default
-            if let attrs = try? fm.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? NSNumber,
-               size.int64Value > 1024 {
-                // Touch access/modification date so frequently used clips stay cached
-                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-                return url
-            }
-            return nil
-        }
-    }
-
     /// Atomically checks for a cached playable MP4 and registers an in-use lease under the cache lock
     /// so concurrent pruning or clearing cannot evict the file before a tile attaches it.
     static func cachedPlayableLease(for sourcePath: String) -> URL? {

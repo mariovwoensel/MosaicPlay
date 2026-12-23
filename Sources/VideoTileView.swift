@@ -106,6 +106,39 @@ private enum TileUIFactory {
         tf.cell?.usesSingleLineMode = true
         return tf
     }
+
+    static func makeGlassSurface(
+        frame: NSRect,
+        glassCornerRadius: CGFloat,
+        fallbackCornerRadius: CGFloat,
+        fallbackBackground: NSColor,
+        fallbackBorder: NSColor? = NSColor(white: 1.0, alpha: 0.15),
+        glassTint: NSColor? = nil
+    ) -> (container: NSView, content: NSView) {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.style = .regular
+            glass.cornerRadius = glassCornerRadius
+            if let glassTint {
+                glass.tintColor = glassTint
+            }
+            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            content.wantsLayer = true
+            content.autoresizingMask = [.width, .height]
+            glass.contentView = content
+            return (glass, content)
+        } else {
+            let view = NSView(frame: frame)
+            view.wantsLayer = true
+            view.layer?.backgroundColor = fallbackBackground.cgColor
+            view.layer?.cornerRadius = fallbackCornerRadius
+            if let fallbackBorder {
+                view.layer?.borderColor = fallbackBorder.cgColor
+                view.layer?.borderWidth = 1
+            }
+            return (view, view)
+        }
+    }
 }
 
 // MARK: - Drag / Swap / Pan Tracking States
@@ -548,6 +581,7 @@ final class VideoTileController: NSObject {
 
     // Per-video options pill (centered 10px above bottom progress bar)
     let hoverTopBar: NSView
+    let hoverTopBarContent: NSView
     let btnPick: NSButton
     let btnMute: NSButton
     let btnSolo: NSButton
@@ -565,6 +599,7 @@ final class VideoTileController: NSObject {
 
     // Bottom scrub & filename bar
     let hoverBottomBar: NSView
+    let hoverBottomBarContent: NSView
     let btnTilePlay: NSButton
     let titleLabel: NSTextField
     let timeLabel: NSTextField
@@ -575,6 +610,7 @@ final class VideoTileController: NSObject {
     // Drop / swap highlight
     let dropHighlight: NSView
     let dropPill: NSView
+    let dropPillContent: NSView
     let dropLabel: NSTextField
 
     // FFmpeg conversion overlay
@@ -645,7 +681,15 @@ final class VideoTileController: NSObject {
         self.emptySplitV = TileUIFactory.makeIconButton(symbol: "rectangle.split.1x2", tooltip: "Split Top / Bottom", pointSize: 12, tint: NSColor(white: 1.0, alpha: 0.65), target: placeholderTarget, action: placeholderSel)
         self.emptyClose = TileUIFactory.makeIconButton(symbol: "xmark", tooltip: "Remove Tile", pointSize: 12, tint: NSColor(white: 1.0, alpha: 0.55), target: placeholderTarget, action: placeholderSel)
 
-        self.hoverTopBar = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 48))
+        let darkFallback = NSColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 0.88)
+        let topSurface = TileUIFactory.makeGlassSurface(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 48),
+            glassCornerRadius: 24,
+            fallbackCornerRadius: 16,
+            fallbackBackground: darkFallback
+        )
+        self.hoverTopBar = topSurface.container
+        self.hoverTopBarContent = topSurface.content
         self.btnPick = TileUIFactory.makeIconButton(symbol: VideoTileController.replaceVideoSymbol, tooltip: "Replace Video", pointSize: 16, target: placeholderTarget, action: placeholderSel)
         self.btnMute = TileUIFactory.makeIconButton(symbol: "speaker.wave.2.fill", tooltip: "Mute / Unmute This Video", pointSize: 16, target: placeholderTarget, action: placeholderSel)
         self.btnSolo = TileUIFactory.makeIconButton(symbol: "headphones", tooltip: "Solo Audio (Mute Others)", pointSize: 16, target: placeholderTarget, action: placeholderSel)
@@ -676,13 +720,29 @@ final class VideoTileController: NSObject {
         }
         self.hoverPillSeps = seps
 
-        self.hoverBottomBar = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 56))
+        let bottomSurface = TileUIFactory.makeGlassSurface(
+            frame: NSRect(x: 0, y: 0, width: 220, height: 56),
+            glassCornerRadius: 18,
+            fallbackCornerRadius: 16,
+            fallbackBackground: darkFallback
+        )
+        self.hoverBottomBar = bottomSurface.container
+        self.hoverBottomBarContent = bottomSurface.content
         self.btnTilePlay = TileUIFactory.makeIconButton(symbol: "pause.fill", tooltip: "Play / Pause This Video", pointSize: 15, target: placeholderTarget, action: placeholderSel)
         self.titleLabel = TileUIFactory.makeLabel(text: "", fontSize: 13, weight: .medium, color: NSColor(white: 1.0, alpha: 0.92), alignment: .left)
         self.timeLabel = TileUIFactory.makeLabel(text: "0:00", fontSize: 12, weight: .regular, color: NSColor(white: 1.0, alpha: 0.65), alignment: .right)
 
         self.dropHighlight = NSView(frame: view.bounds)
-        self.dropPill = NSView(frame: NSRect(x: 0, y: 0, width: 150, height: 32))
+        let dropSurface = TileUIFactory.makeGlassSurface(
+            frame: NSRect(x: 0, y: 0, width: 150, height: 32),
+            glassCornerRadius: 16,
+            fallbackCornerRadius: 16,
+            fallbackBackground: NSColor(red: 10 / 255, green: 132 / 255, blue: 1.0, alpha: 0.92),
+            fallbackBorder: nil,
+            glassTint: NSColor(red: 10 / 255, green: 132 / 255, blue: 1.0, alpha: 0.78)
+        )
+        self.dropPill = dropSurface.container
+        self.dropPillContent = dropSurface.content
         self.dropLabel = TileUIFactory.makeLabel(text: "Drop to Play Here", fontSize: 12, weight: .semibold, color: .white, alignment: .center)
 
         self.loadingOverlay = NSView(frame: view.bounds)
@@ -727,12 +787,7 @@ final class VideoTileController: NSObject {
         emptyOverlay.addSubview(emptyActions)
         view.addSubview(emptyOverlay)
 
-        // Per-video hover options bar (48pt tall, 16pt corner radius, matching bottom bar & top toolbar)
-        hoverTopBar.wantsLayer = true
-        hoverTopBar.layer?.backgroundColor = NSColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 0.88).cgColor
-        hoverTopBar.layer?.cornerRadius = 16
-        hoverTopBar.layer?.borderColor = NSColor(white: 1.0, alpha: 0.15).cgColor
-        hoverTopBar.layer?.borderWidth = 1
+        // Per-video hover options bar (48pt tall, native Liquid Glass .regular on macOS 26+)
         hoverTopBar.isHidden = true
 
         btnPick.target = self;      btnPick.action = #selector(onPick)
@@ -748,32 +803,27 @@ final class VideoTileController: NSObject {
         btnFocus.target = self;     btnFocus.action = #selector(onFocus)
         btnClose.target = self;     btnClose.action = #selector(onClose)
 
-        for btn in topBtns { hoverTopBar.addSubview(btn) }
-        for sep in hoverPillSeps { hoverTopBar.addSubview(sep) }
+        for btn in topBtns { hoverTopBarContent.addSubview(btn) }
+        for sep in hoverPillSeps { hoverTopBarContent.addSubview(sep) }
         view.addSubview(hoverTopBar)
 
-        // Bottom scrub & filename bar (56pt tall for videos, 36pt compact bar for photos, 16pt corner radius)
-        hoverBottomBar.wantsLayer = true
-        hoverBottomBar.layer?.backgroundColor = NSColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 0.88).cgColor
-        hoverBottomBar.layer?.cornerRadius = 16
-        hoverBottomBar.layer?.borderColor = NSColor(white: 1.0, alpha: 0.15).cgColor
-        hoverBottomBar.layer?.borderWidth = 1
+        // Bottom scrub & filename bar (56pt tall for videos, 36pt compact bar for photos; native Liquid Glass .regular on macOS 26+)
         hoverBottomBar.isHidden = true
 
         btnTilePlay.target = self; btnTilePlay.action = #selector(onPlayPause)
         titleLabel.toolTip = "⌘-drag (or drag here) to move or swap tiles • Double-click video to play/pause"
         timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        hoverBottomBar.addSubview(btnTilePlay)
-        hoverBottomBar.addSubview(titleLabel)
-        hoverBottomBar.addSubview(timeLabel)
+        hoverBottomBarContent.addSubview(btnTilePlay)
+        hoverBottomBarContent.addSubview(titleLabel)
+        hoverBottomBarContent.addSubview(timeLabel)
 
         scrubTrackLayer.backgroundColor = NSColor(white: 1.0, alpha: 0.22).cgColor
         scrubTrackLayer.cornerRadius = 3
-        hoverBottomBar.layer?.addSublayer(scrubTrackLayer)
+        hoverBottomBarContent.layer?.addSublayer(scrubTrackLayer)
 
         scrubFillLayer.backgroundColor = NSColor(white: 1.0, alpha: 0.92).cgColor
         scrubFillLayer.cornerRadius = 3
-        hoverBottomBar.layer?.addSublayer(scrubFillLayer)
+        hoverBottomBarContent.layer?.addSublayer(scrubFillLayer)
 
         scrubKnobLayer.backgroundColor = NSColor.white.cgColor
         scrubKnobLayer.cornerRadius = 6
@@ -781,7 +831,7 @@ final class VideoTileController: NSObject {
         scrubKnobLayer.shadowOpacity = 0.45
         scrubKnobLayer.shadowRadius = 2
         scrubKnobLayer.shadowOffset = CGSize(width: 0, height: -1)
-        hoverBottomBar.layer?.addSublayer(scrubKnobLayer)
+        hoverBottomBarContent.layer?.addSublayer(scrubKnobLayer)
         view.addSubview(hoverBottomBar)
 
         // Drop / swap highlight overlay
@@ -791,10 +841,7 @@ final class VideoTileController: NSObject {
         dropHighlight.layer?.borderWidth = 3
         dropHighlight.isHidden = true
 
-        dropPill.wantsLayer = true
-        dropPill.layer?.backgroundColor = NSColor(red: 10 / 255, green: 132 / 255, blue: 1.0, alpha: 0.92).cgColor
-        dropPill.layer?.cornerRadius = 16
-        dropPill.addSubview(dropLabel)
+        dropPillContent.addSubview(dropLabel)
         dropHighlight.addSubview(dropPill)
         view.addSubview(dropHighlight)
 
@@ -1629,6 +1676,9 @@ final class VideoTileController: NSObject {
 
         let dpW = min(max(120, w - 24), 168)
         dropPill.frame = NSRect(x: ((w - dpW) * 0.5).rounded(), y: ((h - 32) * 0.5).rounded(), width: dpW, height: 32)
+        if dropPillContent !== dropPill {
+            dropPillContent.frame = dropPill.bounds
+        }
         dropLabel.frame = NSRect(x: 8, y: 7, width: dpW - 16, height: 18)
 
         emptyIcon.frame = NSRect(x: ((w - 36) * 0.5).rounded(), y: (centerY + 12).rounded(), width: 36, height: 36)
@@ -1648,6 +1698,9 @@ final class VideoTileController: NSObject {
         let bW = max(0, w - bInset * 2)
         let bH: CGFloat = isImage ? 36 : 56
         hoverBottomBar.frame = NSRect(x: bInset, y: bleedBottom + bInset, width: bW, height: bH)
+        if hoverBottomBarContent !== hoverBottomBar {
+            hoverBottomBarContent.frame = hoverBottomBar.bounds
+        }
 
         if isImage {
             btnTilePlay.isHidden = true
@@ -1816,6 +1869,9 @@ final class VideoTileController: NSObject {
         let desiredPillY = bleedBottom + bInset + bH + 10
         let pillY = max(bleedBottom + 6, min(desiredPillY, max(bleedBottom + 6, bleedBottom + h - pillH - 6)))
         hoverTopBar.frame = NSRect(x: bInset, y: pillY, width: bW, height: pillH)
+        if hoverTopBarContent !== hoverTopBar {
+            hoverTopBarContent.frame = hoverTopBar.bounds
+        }
 
         CATransaction.commit()
     }

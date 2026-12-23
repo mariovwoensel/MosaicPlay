@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.11}"
+APP_VERSION="${1:-13.12}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.11." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.12." >&2
   exit 1
 fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
@@ -56,11 +56,29 @@ echo "1/5 Generating Retina AppIcon.icns from $(basename "$ICON_SRC")..."
 echo "2/5 Compiling native Apple Silicon Swift + SwiftUI binary (arm64, v${APP_VERSION})..."
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources" "$STAGE_APP/Contents/Frameworks"
 
+SWIFT_SOURCES=(
+  "$SOURCES_DIR/Models.swift"
+  "$SOURCES_DIR/SwiftUIComponents.swift"
+  "$SOURCES_DIR/MoveToApplications.swift"
+  "$SOURCES_DIR/FFmpegSupport.swift"
+  "$SOURCES_DIR/DividerView.swift"
+  "$SOURCES_DIR/VideoTileView.swift"
+  "$SOURCES_DIR/MosaicWorkspaceController.swift"
+  "$SOURCES_DIR/MosaicAppDelegate.swift"
+  "$SOURCES_DIR/main.swift"
+)
+EXTRA_SWIFT_FLAGS=()
+if [[ "${MOSAICPLAY_SMOKE_BUILD:-0}" == "1" ]]; then
+  EXTRA_SWIFT_FLAGS+=("-DSMOKE_TEST")
+  SWIFT_SOURCES+=("$SOURCES_DIR/SmokeTests.swift")
+fi
+
 TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   -O \
   -whole-module-optimization \
   -target arm64-apple-macosx14.0 \
   -module-cache-path "$MODCACHE" \
+  "${EXTRA_SWIFT_FLAGS[@]}" \
   -F "$SPARKLE_DIR" \
   -framework AppKit \
   -framework SwiftUI \
@@ -73,15 +91,7 @@ TMPDIR="${TMPDIR:-/tmp}" CLANG_MODULE_CACHE_PATH="$MODCACHE" /usr/bin/swiftc \
   -framework Sparkle \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   -o "$STAGE_APP/Contents/MacOS/MosaicPlay" \
-  "$SOURCES_DIR/Models.swift" \
-  "$SOURCES_DIR/SwiftUIComponents.swift" \
-  "$SOURCES_DIR/MoveToApplications.swift" \
-  "$SOURCES_DIR/FFmpegSupport.swift" \
-  "$SOURCES_DIR/DividerView.swift" \
-  "$SOURCES_DIR/VideoTileView.swift" \
-  "$SOURCES_DIR/MosaicWorkspaceController.swift" \
-  "$SOURCES_DIR/MosaicAppDelegate.swift" \
-  "$SOURCES_DIR/main.swift"
+  "${SWIFT_SOURCES[@]}"
 
 chmod 755 "$STAGE_APP/Contents/MacOS/MosaicPlay"
 

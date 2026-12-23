@@ -6,6 +6,7 @@ private func runApp() -> Never {
     let args = Array(CommandLine.arguments.dropFirst())
     let app = NSApplication.shared
 
+    #if SMOKE_TEST
     if args.contains("--smoke-test") {
         let appDelegate = MosaicAppDelegate(isSmokeTest: true)
         let controller = MosaicWorkspaceController(
@@ -33,6 +34,7 @@ private func runApp() -> Never {
         let code = controller.runSmokeTest(appDelegate: appDelegate, videoPaths: videoPaths, snapshotDir: snapshotDir)
         exit(code)
     }
+    #endif
 
     let appDelegate = MosaicAppDelegate(isSmokeTest: false)
 

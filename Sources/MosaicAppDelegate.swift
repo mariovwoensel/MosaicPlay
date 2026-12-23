@@ -17,15 +17,22 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     var appIconWindow: NSWindow?
     var layoutMenuRef: NSMenu?
     var pendingStartupPaths: [String] = []
+    #if SMOKE_TEST
     var isSmokeTest: Bool = false
+    #else
+    let isSmokeTest: Bool = false
+    #endif
     var availableUpdateVersion: String? = nil
     private var launchUpdateTask: Task<Void, Never>?
 
     init(isSmokeTest: Bool = false) {
+        #if SMOKE_TEST
         self.isSmokeTest = isSmokeTest
-        self.layoutOrderModel = LayoutOrderModel(persistToDisk: !isSmokeTest)
-        self.appIconModel = AppIconModel(persistToDisk: !isSmokeTest, isSmokeTest: isSmokeTest)
-        self.keepDisplayAwakeEnabled = isSmokeTest ? true : DisplaySleepManager.isKeepAwakeEnabled()
+        #endif
+        let smoke = self.isSmokeTest
+        self.layoutOrderModel = LayoutOrderModel(persistToDisk: !smoke)
+        self.appIconModel = AppIconModel(persistToDisk: !smoke, isSmokeTest: smoke)
+        self.keepDisplayAwakeEnabled = smoke ? true : DisplaySleepManager.isKeepAwakeEnabled()
         super.init()
         self.layoutOrderModel.onOrderChanged = { [weak self] in
             self?.handleLayoutOrderChanged()
@@ -114,12 +121,31 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        for ws in workspaces {
+            ws.updateUITimerState()
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        for ws in workspaces {
+            if ws.cursorHidden { ws.setCursorHidden(false) }
+            ws.updateUITimerState()
+        }
+    }
+
     func applicationDidHide(_ notification: Notification) {
         refreshDisplaySleepAssertion()
+        for ws in workspaces {
+            ws.updateUITimerState()
+        }
     }
 
     func applicationDidUnhide(_ notification: Notification) {
         refreshDisplaySleepAssertion()
+        for ws in workspaces {
+            ws.updateUITimerState()
+        }
     }
 
     func refreshDisplaySleepAssertion() {
@@ -239,12 +265,13 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applyImportedMultiWindowGrid(
         _ doc: MosaicPlayGridDocument,
         primaryWorkspace: MosaicWorkspaceController,
+        existingPaths: Set<String>? = nil,
         hasFFmpegOverride: Bool? = nil
     ) throws -> (windowCount: Int, loadedCount: Int, missingPaths: [String], pendingByWorkspace: [(MosaicWorkspaceController, [PendingFFmpegGridTile])]) {
         let rawEntries = doc.windows ?? []
         let entries = Array(rawEntries.prefix(AppConstants.maxImportedWindows))
         guard !entries.isEmpty else {
-            let single = try primaryWorkspace.applyImportedGrid(doc, hasFFmpegOverride: hasFFmpegOverride)
+            let single = try primaryWorkspace.applyImportedGrid(doc, existingPaths: existingPaths, hasFFmpegOverride: hasFFmpegOverride)
             return (1, single.loadedCount, single.missingPaths, single.ffmpegPendingTiles.isEmpty ? [] : [(primaryWorkspace, single.ffmpegPendingTiles)])
         }
 
@@ -275,7 +302,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 window: entry.window,
                 windows: nil
             )
-            let outcome = try targetWS.applyImportedGrid(entryDoc, hasFFmpegOverride: hasFFmpegOverride)
+            let outcome = try targetWS.applyImportedGrid(entryDoc, existingPaths: existingPaths, hasFFmpegOverride: hasFFmpegOverride)
             totalLoaded += outcome.loadedCount
             allMissing.append(contentsOf: outcome.missingPaths)
             if !outcome.ffmpegPendingTiles.isEmpty {

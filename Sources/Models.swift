@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.11"
+    static let fallbackVersion = "13.12"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -1002,13 +1002,6 @@ enum MediaFiles {
         isSupportedVideoPath(path) || isStaticImagePath(path)
     }
 
-    static func isNativeVideoPath(_ path: String) -> Bool {
-        let name = (path as NSString).lastPathComponent
-        guard !name.isEmpty, !name.hasPrefix(".") else { return false }
-        let ext = (name as NSString).pathExtension.lowercased()
-        return AppConstants.nativeVideoExtensions.contains(ext)
-    }
-
     static func requiresFFmpeg(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         guard !name.isEmpty, !name.hasPrefix(".") else { return false }
@@ -1290,7 +1283,13 @@ enum AppIconOption: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 
     @MainActor
+    private static var imageCache: [AppIconOption: NSImage] = [:]
+
+    @MainActor
     func loadImage() -> NSImage? {
+        if let cached = Self.imageCache[self] {
+            return cached
+        }
         if let url = Bundle.main.url(forResource: resourceName, withExtension: "png"),
            let data = try? Data(contentsOf: url),
            let rep = NSBitmapImageRep(data: data) {
@@ -1298,11 +1297,13 @@ enum AppIconOption: String, CaseIterable, Identifiable, Codable, Sendable {
             rep.size = pixelSize
             let img = NSImage(size: pixelSize)
             img.addRepresentation(rep)
+            Self.imageCache[self] = img
             return img
         }
         if self == .defaultOption,
            let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let img = NSImage(contentsOf: icnsURL) {
+            Self.imageCache[self] = img
             return img
         }
         return nil
@@ -1581,6 +1582,8 @@ enum MosaicPlayDocumentCodec {
 
 enum LaunchUpdateChecker {
     nonisolated static let checkOnLaunchDefaultsKey = "MosaicPlayCheckForUpdatesOnLaunch"
+    nonisolated static let maxAppcastBytes = 262_144
+    nonisolated static let maxVersionLength = 16
 
     static var isCheckOnLaunchEnabled: Bool {
         if UserDefaults.standard.object(forKey: checkOnLaunchDefaultsKey) == nil {
@@ -1593,19 +1596,28 @@ enum LaunchUpdateChecker {
         UserDefaults.standard.set(enabled, forKey: checkOnLaunchDefaultsKey)
     }
 
-    /// Extracts the newest version string from a Sparkle appcast XML document.
+    /// Validates a remote version string strictly against `^[0-9]+(\.[0-9]+)*$` with a length cap.
+    static func isValidRemoteVersion(_ version: String) -> Bool {
+        guard !version.isEmpty, version.count <= maxVersionLength else { return false }
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+    }
+
+    /// Extracts the newest validated version string from a Sparkle 2 appcast XML document.
     static func extractLatestVersion(fromAppcastXML xml: String) -> String? {
         let patterns = [
             #"<sparkle:shortVersionString>\s*([^<\s]+)\s*</sparkle:shortVersionString>"#,
-            #"<sparkle:version>\s*([^<\s]+)\s*</sparkle:version>"#,
-            #"sparkle:shortVersionString="([^"]+)""#
+            #"<sparkle:version>\s*([^<\s]+)\s*</sparkle:version>"#
         ]
         for pattern in patterns {
             if let regex = try? NSRegularExpression(pattern: pattern, options: []),
                let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
                let range = Range(match.range(at: 1), in: xml) {
                 let raw = String(xml[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !raw.isEmpty { return raw }
+                if isValidRemoteVersion(raw) { return raw }
             }
         }
         return nil
@@ -1618,22 +1630,35 @@ enum LaunchUpdateChecker {
 
     /// Returns `true` when `remote` is strictly newer than `current` using numeric dot-version comparison.
     static func isNewerVersion(_ remote: String, than current: String) -> Bool {
-        let r = normalizedNumericPrefix(remote)
+        guard isValidRemoteVersion(remote) else { return false }
         let c = normalizedNumericPrefix(current)
-        guard !r.isEmpty, !c.isEmpty else { return false }
-        return r.compare(c, options: .numeric) == .orderedDescending
+        guard !c.isEmpty else { return false }
+        return remote.compare(c, options: .numeric) == .orderedDescending
     }
 
-    /// Performs a single lightweight read-only GET of `appcast.xml` with no retries and returns the new version if available.
+    /// Performs a single lightweight read-only GET of `appcast.xml` with streaming byte cap and no retries.
     static func checkOnce(currentVersion: String = AppConstants.appVersion) async -> String? {
         guard let url = URL(string: AppConstants.appcastFeedURL) else { return nil }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
         req.httpMethod = "GET"
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  data.count <= 262_144,
-                  let xml = String(data: data, encoding: .utf8),
+            let (bytes, response) = try await URLSession.shared.bytes(for: req)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  http.expectedContentLength <= Int64(maxAppcastBytes) else {
+                return nil
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(min(maxAppcastBytes, Int(http.expectedContentLength)))
+            }
+            for try await byte in bytes {
+                if data.count >= maxAppcastBytes {
+                    return nil
+                }
+                data.append(byte)
+            }
+            guard let xml = String(data: data, encoding: .utf8),
                   let latest = extractLatestVersion(fromAppcastXML: xml),
                   isNewerVersion(latest, than: currentVersion) else {
                 return nil

@@ -106,6 +106,35 @@ final class ToastHUDState {
     var message: String = ""
 }
 
+// MARK: - Native Liquid Glass Surface Helper (macOS 26+ with macOS 14–15 Fallback)
+
+private extension View {
+    @ViewBuilder
+    func liquidGlassSurface<GlassShape: Shape, FallbackShape: InsettableShape>(
+        glassShape: GlassShape,
+        fallbackShape: FallbackShape,
+        fallbackDarkOpacity: Double,
+        fallbackBorderOpacity: Double
+    ) -> some View {
+        if #available(macOS 26.0, *) {
+            self
+                .glassEffect(.regular, in: glassShape)
+        } else {
+            self
+                .background(
+                    fallbackShape
+                        .fill(.ultraThinMaterial)
+                        .overlay(fallbackShape.fill(Color.black.opacity(fallbackDarkOpacity)))
+                )
+                .overlay(
+                    fallbackShape
+                        .strokeBorder(Color.white.opacity(fallbackBorderOpacity), lineWidth: 1)
+                )
+                .clipShape(fallbackShape)
+        }
+    }
+}
+
 // MARK: - Floating Top Toolbar (SwiftUI)
 
 struct FloatingToolbarActions {
@@ -190,19 +219,12 @@ struct FloatingToolbarView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 40)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.black.opacity(0.42))
-                )
+        .liquidGlassSurface(
+            glassShape: Capsule(style: .continuous),
+            fallbackShape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+            fallbackDarkOpacity: 0.42,
+            fallbackBorderOpacity: 0.18
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .fixedSize()
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
@@ -328,19 +350,12 @@ struct FloatingToolbarView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 48)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(0.34))
-                )
+        .liquidGlassSurface(
+            glassShape: Capsule(style: .continuous),
+            fallbackShape: RoundedRectangle(cornerRadius: 16, style: .continuous),
+            fallbackDarkOpacity: 0.34,
+            fallbackBorderOpacity: 0.16
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .fixedSize()
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
@@ -574,19 +589,12 @@ struct LayoutsDropdownView: View {
         }
         .padding(6)
         .frame(width: 248)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.black.opacity(0.48))
-                )
+        .liquidGlassSurface(
+            glassShape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+            fallbackShape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+            fallbackDarkOpacity: 0.48,
+            fallbackBorderOpacity: 0.16
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .fixedSize()
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
@@ -1160,14 +1168,11 @@ struct ToastHUDView: View {
             .lineLimit(1)
             .padding(.horizontal, 16)
             .frame(height: 34)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.36)))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+            .liquidGlassSurface(
+                glassShape: Capsule(style: .continuous),
+                fallbackShape: Capsule(style: .continuous),
+                fallbackDarkOpacity: 0.36,
+                fallbackBorderOpacity: 0.16
             )
             .fixedSize()
             .ignoresSafeArea()
@@ -1243,14 +1248,11 @@ struct UpdateBannerView: View {
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .frame(height: 36)
-        .background(
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.42)))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        .liquidGlassSurface(
+            glassShape: Capsule(style: .continuous),
+            fallbackShape: Capsule(style: .continuous),
+            fallbackDarkOpacity: 0.42,
+            fallbackBorderOpacity: 0.18
         )
         .fixedSize()
         .ignoresSafeArea()
