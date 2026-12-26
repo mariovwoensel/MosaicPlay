@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 enum AppConstants {
     static let appName = "MosaicPlay"
     static let bundleIdentifier = "com.mosaicplay.app"
-    static let fallbackVersion = "13.12"
+    static let fallbackVersion = "13.13"
     static let nativeVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
     static let ffmpegVideoExtensions: Set<String> = [
         "mkv", "webm", "avi", "flv", "wmv", "ts", "mts", "m2ts",
@@ -67,7 +67,8 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case onePlusTwo        = "1+2"
     case onePlusFour       = "1+4"
     case twoByTwo          = "2x2"
-    // Default Layouts Menu (9)
+    // Default Layouts Menu (10)
+    case single            = "1x1"
     case onePlusTwoStacked = "1+2s"
     case twoRows           = "2row"
     case centerStage       = "center3"
@@ -86,6 +87,8 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var tileCount: Int {
         switch self {
+        case .single:
+            return 1
         case .twoCol, .twoRows:
             return 2
         case .threeCol, .onePlusTwo, .onePlusTwoStacked, .centerStage:
@@ -107,6 +110,7 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var menuTitle: String {
         switch self {
+        case .single:            return "1×1 Grid"
         case .twoCol:            return "2 Columns"
         case .threeCol:          return "3 Columns"
         case .fourCol:           return "4 Columns"
@@ -132,6 +136,10 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     /// Normalized tile rectangles (x, y, w, h) in 0...1 top-down coordinates matching `BSPTree.buildPresetTree`.
     var normalizedRects: [(CGFloat, CGFloat, CGFloat, CGFloat)] {
         switch self {
+        case .single:
+            return [
+                (0, 0, 1, 1)
+            ]
         case .twoCol:
             return [
                 (0, 0, 0.5, 1),
@@ -267,6 +275,8 @@ enum LayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
 
         let full = CGRect(x: 0, y: 0, width: width, height: height)
         switch self {
+        case .single:
+            out = [full]
         case .twoCol:
             out = splitCols(full, 2)
         case .twoRows:
@@ -767,6 +777,8 @@ enum BSPTree {
         }
 
         switch preset {
+        case .single:
+            return nextLeaf()
         case .twoCol:
             return makeSplit(
                 .horizontal, ratio: 0.5,
@@ -1120,8 +1132,12 @@ enum MediaFiles {
     static func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "0:00" }
         let total = Int(seconds)
-        let m = total / 60
+        let h = total / 3600
+        let m = (total % 3600) / 60
         let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
         return String(format: "%d:%02d", m, s)
     }
 }
@@ -1198,6 +1214,51 @@ struct MosaicPlaySettingsDocument: Codable, Sendable {
     var checkForUpdatesOnLaunch: Bool?
     var appIcon: String? = nil
     var keepDisplayAwake: Bool? = nil
+    var skipIntervalSeconds: Double? = nil
+}
+
+// MARK: - Arrow-Key Skip Interval Persistence
+
+enum SkipIntervalStore {
+    static let defaultsKey = "MosaicPlaySkipIntervalSeconds"
+    static let defaultSeconds: Double = 5.0
+    static let minSeconds: Double = 0.5
+    static let maxSeconds: Double = 600.0
+    static let presets: [Double] = [1, 3, 5, 10, 15, 30]
+
+    static func sanitize(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return defaultSeconds }
+        let clamped = min(max(value, minSeconds), maxSeconds)
+        return (clamped * 10.0).rounded() / 10.0
+    }
+
+    static func load(defaults: UserDefaults = .standard) -> Double {
+        guard defaults.object(forKey: defaultsKey) != nil else {
+            return defaultSeconds
+        }
+        return sanitize(defaults.double(forKey: defaultsKey))
+    }
+
+    static func save(_ seconds: Double, defaults: UserDefaults = .standard) {
+        let clean = sanitize(seconds)
+        if abs(clean - defaultSeconds) < 0.001 {
+            defaults.removeObject(forKey: defaultsKey)
+        } else {
+            defaults.set(clean, forKey: defaultsKey)
+        }
+    }
+
+    static func isPreset(_ seconds: Double) -> Bool {
+        presets.contains { abs($0 - seconds) < 0.001 }
+    }
+
+    static func format(_ seconds: Double) -> String {
+        let clean = sanitize(seconds)
+        if abs(clean - clean.rounded()) < 0.001 {
+            return "\(Int(clean.rounded()))s"
+        }
+        return String(format: "%.1fs", clean)
+    }
 }
 
 // MARK: - Keep Display Awake (IOKit Power Management)

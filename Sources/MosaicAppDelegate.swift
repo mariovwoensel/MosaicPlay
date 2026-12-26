@@ -11,6 +11,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     let appIconModel: AppIconModel
     let displaySleepController = DisplaySleepController()
     var keepDisplayAwakeEnabled: Bool
+    var skipIntervalSeconds: Double
     var updaterController: SPUStandardUpdaterController?
     var aboutWindow: NSWindow?
     var customizeLayoutsWindow: NSWindow?
@@ -25,6 +26,12 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     var availableUpdateVersion: String? = nil
     private var launchUpdateTask: Task<Void, Never>?
 
+    private struct SavedWindowPreFocusState {
+        weak var workspace: MosaicWorkspaceController?
+        var wasGlobalPlaying: Bool
+    }
+    private var preFocusPlaybackSnapshots: [ObjectIdentifier: SavedWindowPreFocusState] = [:]
+
     init(isSmokeTest: Bool = false) {
         #if SMOKE_TEST
         self.isSmokeTest = isSmokeTest
@@ -33,6 +40,7 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         self.layoutOrderModel = LayoutOrderModel(persistToDisk: !smoke)
         self.appIconModel = AppIconModel(persistToDisk: !smoke, isSmokeTest: smoke)
         self.keepDisplayAwakeEnabled = smoke ? true : DisplaySleepManager.isKeepAwakeEnabled()
+        self.skipIntervalSeconds = smoke ? SkipIntervalStore.defaultSeconds : SkipIntervalStore.load()
         super.init()
         self.layoutOrderModel.onOrderChanged = { [weak self] in
             self?.handleLayoutOrderChanged()
@@ -94,6 +102,12 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.activate(ignoringOtherApps: true)
         first.mainWindow?.makeKeyAndOrderFront(nil)
         scheduleLaunchUpdateCheckIfEnabled()
+        if !isSmokeTest {
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                FFmpegTranscoder.pruneCache()
+            }
+        }
     }
 
     private func scheduleLaunchUpdateCheckIfEnabled() {
@@ -167,6 +181,14 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             DisplaySleepManager.setKeepAwakeEnabled(enabled)
         }
         refreshDisplaySleepAssertion()
+    }
+
+    func setSkipIntervalSeconds(_ seconds: Double, persist: Bool = true) {
+        let clean = SkipIntervalStore.sanitize(seconds)
+        skipIntervalSeconds = clean
+        if persist && !isSmokeTest {
+            SkipIntervalStore.save(clean)
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -275,20 +297,10 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return (1, single.loadedCount, single.missingPaths, single.ffmpegPendingTiles.isEmpty ? [] : [(primaryWorkspace, single.ffmpegPendingTiles)])
         }
 
-        var totalLoaded = 0
-        var allMissing: [String] = []
-        var pendingByWS: [(MosaicWorkspaceController, [PendingFFmpegGridTile])] = []
-
-        for (idx, entry) in entries.enumerated() {
-            let targetWS: MosaicWorkspaceController
-            if idx == 0 {
-                targetWS = primaryWorkspace
-            } else {
-                targetWS = openNewWindow(withPaths: [], activate: !isSmokeTest)
-            }
-            if let winCfg = entry.window {
-                targetWS.applyImportedWindowFrame(winCfg)
-            }
+        // Pre-validate every window's layout and tile IDs before modifying any existing grid or opening new windows
+        var preparedEntries: [(ExportedWindowGridEntry, MosaicWorkspaceController.PreparedGridImport)] = []
+        preparedEntries.reserveCapacity(entries.count)
+        for entry in entries {
             let entryDoc = MosaicPlayGridDocument(
                 type: MosaicPlayDocumentType.grid,
                 version: MosaicPlayDocumentType.currentVersion,
@@ -302,7 +314,26 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 window: entry.window,
                 windows: nil
             )
-            let outcome = try targetWS.applyImportedGrid(entryDoc, existingPaths: existingPaths, hasFFmpegOverride: hasFFmpegOverride)
+            let prepared = try MosaicWorkspaceController.prepareGridImport(entryDoc)
+            preparedEntries.append((entry, prepared))
+        }
+
+        var totalLoaded = 0
+        var allMissing: [String] = []
+        var pendingByWS: [(MosaicWorkspaceController, [PendingFFmpegGridTile])] = []
+
+        for (idx, item) in preparedEntries.enumerated() {
+            let (entry, prepared) = item
+            let targetWS: MosaicWorkspaceController
+            if idx == 0 {
+                targetWS = primaryWorkspace
+            } else {
+                targetWS = openNewWindow(withPaths: [], activate: !isSmokeTest)
+            }
+            if let winCfg = entry.window {
+                targetWS.applyImportedWindowFrame(winCfg)
+            }
+            let outcome = targetWS.applyPreparedGrid(prepared, existingPaths: existingPaths, hasFFmpegOverride: hasFFmpegOverride)
             totalLoaded += outcome.loadedCount
             allMissing.append(contentsOf: outcome.missingPaths)
             if !outcome.ffmpegPendingTiles.isEmpty {
@@ -312,40 +343,62 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return (entries.count, totalLoaded, allMissing, pendingByWS)
     }
 
-    func toggleGlobalPlayPauseAcrossWindows(originatingWorkspace: MosaicWorkspaceController) {
-        let targets = workspaces.contains(where: { $0 === originatingWorkspace })
-            ? workspaces
-            : [originatingWorkspace] + workspaces
+    // MARK: - Multi-Window Focus Playback Coordination
 
-        // If the active window is focused on a single video tile, keep single-tile Focus toggle behavior
-        if originatingWorkspace.handleFocusedTilePlayPauseIfNeeded() {
+    func originalPreFocusGlobalPlaying(for ws: MosaicWorkspaceController) -> Bool? {
+        preFocusPlaybackSnapshots[ObjectIdentifier(ws)]?.wasGlobalPlaying
+    }
+
+    func recordExplicitPlaybackChoice(for ws: MosaicWorkspaceController, playing: Bool) {
+        let key = ObjectIdentifier(ws)
+        if preFocusPlaybackSnapshots[key] != nil {
+            preFocusPlaybackSnapshots[key] = SavedWindowPreFocusState(workspace: ws, wasGlobalPlaying: playing)
+        }
+    }
+
+    func workspaceDidEnterFocus(_ entering: MosaicWorkspaceController) {
+        for ws in workspaces where !ws.cleanedUp {
+            let key = ObjectIdentifier(ws)
+            if preFocusPlaybackSnapshots[key] == nil {
+                let origPlaying = (ws === entering) ? ws.savedFocusGlobalPlaying : ws.globalPlaying
+                preFocusPlaybackSnapshots[key] = SavedWindowPreFocusState(workspace: ws, wasGlobalPlaying: origPlaying)
+            }
+        }
+        for other in workspaces where other !== entering && !other.cleanedUp {
+            other.applyGlobalPlaybackState(playing: false)
+        }
+    }
+
+    func workspaceDidExitFocus(_ exiting: MosaicWorkspaceController) {
+        let remainingFocused = workspaces.contains { !$0.cleanedUp && $0.focusedTileId != nil }
+        if remainingFocused {
+            // Another window is still focused; keep this window paused until the last Focus ends
+            if !exiting.cleanedUp && exiting.focusedTileId == nil {
+                exiting.applyGlobalPlaybackState(playing: false)
+            }
             return
         }
 
-        let hasAnyMedia = targets.contains { !$0.loadedTiles.isEmpty }
-        if !hasAnyMedia {
-            originatingWorkspace.openFilePicker(forTileId: nil, kind: .allMedia)
-            return
+        let snapshots = preFocusPlaybackSnapshots
+        preFocusPlaybackSnapshots.removeAll()
+        for (_, entry) in snapshots {
+            guard let ws = entry.workspace, !ws.cleanedUp, ws !== exiting else { continue }
+            if entry.wasGlobalPlaying {
+                ws.applyGlobalPlaybackState(playing: true, preserveIndividualPauses: true)
+            }
         }
-
-        let hasAnyVideo = targets.contains { ws in ws.loadedTiles.contains { !$0.isImage } }
-        if !hasAnyVideo {
-            return
-        }
-
-        let anyPlaying = targets.contains { $0.isEffectivelyPlayingAnyVideo() }
-        let targetPlaying = !anyPlaying
-        for ws in targets {
-            ws.applyGlobalPlaybackState(playing: targetPlaying)
-        }
-        originatingWorkspace.showToast(targetPlaying ? "Playing All" : "Paused All")
     }
 
     func workspaceDidClose(_ ws: MosaicWorkspaceController) {
         let wasLast = (workspaces.count <= 1)
-        ws.restoreOtherWindowsPausedByFocus()
+        let hadFocus = (ws.focusedTileId != nil)
+        ws.focusedTileId = nil
         ws.cleanupResources(saveWindowPrefs: wasLast)
         workspaces.removeAll { $0 === ws }
+        preFocusPlaybackSnapshots.removeValue(forKey: ObjectIdentifier(ws))
+        if hadFocus {
+            workspaceDidExitFocus(ws)
+        }
         if lastActiveWorkspace === ws {
             lastActiveWorkspace = workspaces.last
         }
@@ -441,6 +494,19 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         addItem(playMenu, title: "Play / Pause All (Space)", action: #selector(menuPlayPause))
         addItem(playMenu, title: "Restart All From 0:00 (R)", action: #selector(menuRestartAll))
         addItem(playMenu, title: "Mute / Unmute All (M)", action: #selector(menuMuteAll))
+        playMenu.addItem(.separator())
+        addItem(playMenu, title: "Skip Backward (←)", action: #selector(menuSkipBackward))
+        addItem(playMenu, title: "Skip Forward (→)", action: #selector(menuSkipForward))
+        let skipIntervalItem = NSMenuItem(title: "Skip Interval", action: nil, keyEquivalent: "")
+        let skipMenu = NSMenu(title: "Skip Interval")
+        for sec in SkipIntervalStore.presets {
+            let label = sec == 1 ? "1 second" : "\(Int(sec)) seconds"
+            addItem(skipMenu, title: label, action: #selector(menuSelectSkipInterval(_:)), represented: NSNumber(value: sec))
+        }
+        skipMenu.addItem(.separator())
+        addItem(skipMenu, title: "Custom…", action: #selector(menuCustomSkipInterval))
+        skipIntervalItem.submenu = skipMenu
+        playMenu.addItem(skipIntervalItem)
         playMenu.addItem(.separator())
         addItem(playMenu, title: "Slower Speed ([)", action: #selector(menuSlower), key: "[")
         addItem(playMenu, title: "Faster Speed (])", action: #selector(menuFaster), key: "]")
@@ -538,6 +604,27 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if menuItem.action == #selector(menuToggleKeepDisplayAwake) {
             menuItem.state = keepDisplayAwakeEnabled ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(menuSkipBackward) {
+            menuItem.title = "Skip Backward \(SkipIntervalStore.format(skipIntervalSeconds)) (←)"
+            return activeWorkspace?.activeVideoTileId() != nil
+        }
+        if menuItem.action == #selector(menuSkipForward) {
+            menuItem.title = "Skip Forward \(SkipIntervalStore.format(skipIntervalSeconds)) (→)"
+            return activeWorkspace?.activeVideoTileId() != nil
+        }
+        if menuItem.action == #selector(menuSelectSkipInterval(_:)),
+           let num = menuItem.representedObject as? NSNumber {
+            menuItem.state = abs(num.doubleValue - skipIntervalSeconds) < 0.001 ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(menuCustomSkipInterval) {
+            let isCustom = !SkipIntervalStore.isPreset(skipIntervalSeconds)
+            menuItem.title = isCustom
+                ? "Custom (\(SkipIntervalStore.format(skipIntervalSeconds)))…"
+                : "Custom…"
+            menuItem.state = isCustom ? .on : .off
             return true
         }
         if menuItem.action == #selector(menuSelectPreset(_:)),
@@ -689,6 +776,55 @@ final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func menuMuteAll() {
         activeWorkspace?.wakeHUD()
         activeWorkspace?.toggleMuteAll()
+    }
+    @objc private func menuSkipBackward() {
+        activeWorkspace?.skipActiveVideo(forward: false)
+    }
+    @objc private func menuSkipForward() {
+        activeWorkspace?.skipActiveVideo(forward: true)
+    }
+    @objc private func menuSelectSkipInterval(_ sender: NSMenuItem) {
+        guard let num = sender.representedObject as? NSNumber else { return }
+        setSkipIntervalSeconds(num.doubleValue, persist: true)
+        activeWorkspace?.showToast("Skip Interval: \(SkipIntervalStore.format(skipIntervalSeconds))")
+    }
+    @objc private func menuCustomSkipInterval() {
+        guard !isSmokeTest else { return }
+        let ws = activeWorkspace
+        ws?.modalOpen = true
+        ws?.setCursorHidden(false)
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        if let icon = appIconModel.currentImage ?? loadBundleAppIcon() {
+            alert.icon = icon
+        }
+        alert.messageText = "Custom Skip Interval"
+        alert.informativeText = "Enter how many seconds the Left and Right arrow keys skip (0.5 to 600):"
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        let cur = skipIntervalSeconds
+        field.stringValue = abs(cur - cur.rounded()) < 0.001 ? "\(Int(cur.rounded()))" : String(format: "%.1f", cur)
+        field.placeholderString = "5"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        let response = alert.runModal()
+        ws?.modalOpen = false
+        ws?.lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+
+        guard response == .alertFirstButtonReturn else { return }
+        let raw = field.stringValue
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let parsed = Double(raw), parsed.isFinite, parsed > 0 else {
+            ws?.showToast("Enter a valid number of seconds")
+            return
+        }
+        setSkipIntervalSeconds(parsed, persist: true)
+        ws?.showToast("Skip Interval: \(SkipIntervalStore.format(skipIntervalSeconds))")
     }
     @objc private func menuSlower() {
         activeWorkspace?.wakeHUD()

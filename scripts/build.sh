@@ -2,22 +2,47 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_VERSION="${1:-13.12}"
+APP_PATH="$ROOT_DIR/MosaicPlay.app"
+SKIP_ARCHIVE=0
+APP_VERSION=""
+while (( $# > 0 )); do
+  case "$1" in
+    --out)
+      shift
+      if (( $# == 0 )); then
+        echo "ERROR: --out requires a destination .app path." >&2
+        exit 1
+      fi
+      APP_PATH="$1"
+      SKIP_ARCHIVE=1
+      shift
+      ;;
+    *)
+      if [[ -z "$APP_VERSION" ]]; then
+        APP_VERSION="$1"
+      else
+        echo "ERROR: Unexpected argument '$1'." >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+APP_VERSION="${APP_VERSION:-13.13}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.12." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.13." >&2
   exit 1
 fi
-APP_PATH="$ROOT_DIR/MosaicPlay.app"
 VERSIONS_DIR="$ROOT_DIR/versions"
-BUILD_DIR="$ROOT_DIR/build"
+BUILD_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/mosaicplay-build.XXXXXX")"
 STAGE_APP="$BUILD_DIR/MosaicPlay.app"
 SOURCES_DIR="$ROOT_DIR/Sources"
 SPARKLE_DIR="$ROOT_DIR/Vendor/Sparkle"
 SPARKLE_FW="$SPARKLE_DIR/Sparkle.framework"
 ICON_GEN="$ROOT_DIR/scripts/generate_icon.js"
 ICON_SRC="$ROOT_DIR/icons/MosaicPlay 4.png"
-MODCACHE="${CLANG_MODULE_CACHE_PATH:-/tmp/swift_modcache}"
+MODCACHE="${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/mosaicplay-swift-modcache-$(/usr/bin/id -u)}"
 
 SPARKLE_FEED_URL="https://github.com/mariovwoensel/MosaicPlay/releases/latest/download/appcast.xml"
 SPARKLE_PUBLIC_ED_KEY="z3c1hPeez91O2kLMY7I8emkZns43MwW4VI/AnnO05yg="
@@ -47,7 +72,6 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$MODCACHE"
 
 echo "1/5 Generating Retina AppIcon.icns from $(basename "$ICON_SRC")..."
@@ -180,7 +204,10 @@ cat << PLIST > "$STAGE_APP/Contents/Info.plist"
 				<string>org.matroska.mkv</string>
 				<string>org.webmproject.webm</string>
 				<string>com.microsoft.windows-media-wmv</string>
-				<string>com.adobe.flash-video</string>
+				<string>com.microsoft.advanced-systems-format</string>
+				<string>com.adobe.flash.video</string>
+				<string>com.mosaicplay.vob</string>
+				<string>com.mosaicplay.divx</string>
 				<string>public.folder</string>
 			</array>
 		</dict>
@@ -205,6 +232,81 @@ cat << PLIST > "$STAGE_APP/Contents/Info.plist"
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>MosaicPlay</string>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Matroska Video</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.matroska.mkv</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mkv</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>video/x-matroska</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>DVD Video Object</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.mosaicplay.vob</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>vob</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>DivX Video</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.mosaicplay.divx</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>divx</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Advanced Systems Format Video</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.microsoft.advanced-systems-format</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>asf</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
@@ -258,15 +360,18 @@ echo "5/5 Signing Sparkle.framework and MosaicPlay.app inside-out (ad-hoc, arm64
 /usr/bin/codesign --force --sign - "$STAGE_APP"
 /usr/bin/codesign --verify --deep --strict "$STAGE_APP"
 
-# Only archive previous unedited MosaicPlay.app and replace it after the new build compiles and verifies cleanly
-if [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
+# Only archive previous unedited MosaicPlay.app (as .zip so macOS Launch Services ignores it) when building into default root path
+if (( SKIP_ARCHIVE == 0 )) && [[ -d "$APP_PATH" && -f "$APP_PATH/Contents/Info.plist" ]]; then
   CURRENT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "")"
   if [[ "$CURRENT_VER" =~ $VERSION_PATTERN && "$CURRENT_VER" != "$APP_VERSION" ]]; then
-    ARCHIVE_PATH="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app"
+    ARCHIVE_ZIP="$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.zip"
     mkdir -p "$VERSIONS_DIR"
-    if [[ ! -d "$ARCHIVE_PATH" ]]; then
-      echo "Archiving current v${CURRENT_VER} -> $ARCHIVE_PATH"
-      cp -R "$APP_PATH" "$ARCHIVE_PATH"
+    if [[ ! -f "$ARCHIVE_ZIP" && ! -d "$VERSIONS_DIR/MosaicPlay ${CURRENT_VER}.app" ]]; then
+      echo "Archiving current v${CURRENT_VER} -> $ARCHIVE_ZIP"
+      ARCHIVE_TMP="$BUILD_DIR/MosaicPlay ${CURRENT_VER}.app"
+      cp -R "$APP_PATH" "$ARCHIVE_TMP"
+      /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$ARCHIVE_TMP" "$ARCHIVE_ZIP"
+      rm -rf "$ARCHIVE_TMP"
     fi
   fi
 fi
@@ -280,6 +385,10 @@ if mv "$STAGE_APP" "$APP_PATH"; then
     if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
       rm -rf "$BACKUP_DIR"
       BACKUP_DIR=""
+    fi
+    LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [[ -x "$LSREG" ]]; then
+      "$LSREG" -u "$APP_PATH" >/dev/null 2>&1 || true
     fi
   else
     echo "ERROR: Built MosaicPlay.app missing after move." >&2

@@ -637,7 +637,7 @@ enum FFmpegTranscoder {
     }
 
     static let minFreeDiskBytes: Int64 = 200 * 1024 * 1024 // 200 MiB safety floor
-    private static let processTimeoutSeconds: TimeInterval = 300   // 5-minute safety timeout
+    static let defaultStallTimeoutSeconds: TimeInterval = 90 // Stall limit (no progress for 90s)
 
     /// Pure disk-space evaluator: treats measured `0` (or anything below `minRequiredBytes`) as insufficient,
     /// while returning `true` only when neither capacity key is available from the volume.
@@ -702,13 +702,14 @@ enum FFmpegTranscoder {
                 "-nostdin",
                 "-y",
                 "-loglevel", "error",
+                "-progress", "pipe:1",
                 "-protocol_whitelist", "file",
                 "-i", "file:\(absSourcePath)",
                 "-map", "0:v:0",
                 "-map", "0:a:0?"
             ]
 
-            // 1) Fast lossless remux (works instantly for H.264/HEVC inside .mkv/.ts/.flv)
+            // 1) Fast lossless remux (works instantly for H.264 inside .mkv/.ts/.flv)
             let remuxArgs = baseArgs + [
                 "-c:v", "copy",
                 "-c:a", "aac",
@@ -718,6 +719,22 @@ enum FFmpegTranscoder {
             ]
 
             if try await runAndValidate(ffmpegPath: ffmpegPath, arguments: remuxArgs, outputURL: partURL) {
+                try finalizeCacheFileAndAcquireLease(partURL: partURL, finalURL: finalURL)
+                pruneCache(protecting: finalURL)
+                return FFmpegPlayableResult(url: finalURL, fromCache: false)
+            }
+
+            // 1b) Fast lossless HEVC remux with Apple-compatible hvc1 codec tag (avoids lossy re-encode of HEVC .mkv)
+            let hevcRemuxArgs = baseArgs + [
+                "-c:v", "copy",
+                "-tag:v", "hvc1",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                partURL.path
+            ]
+
+            if try await runAndValidate(ffmpegPath: ffmpegPath, arguments: hevcRemuxArgs, outputURL: partURL) {
                 try finalizeCacheFileAndAcquireLease(partURL: partURL, finalURL: finalURL)
                 pruneCache(protecting: finalURL)
                 return FFmpegPlayableResult(url: finalURL, fromCache: false)
@@ -753,7 +770,11 @@ enum FFmpegTranscoder {
                 partURL.path
             ]
 
-            let (ok, errText) = try await runProcess(ffmpegPath: ffmpegPath, arguments: swArgs)
+            let (ok, errText) = try await runProcess(
+                ffmpegPath: ffmpegPath,
+                arguments: swArgs,
+                outputURLForActivity: partURL
+            )
             if ok, await isAVFoundationPlayable(url: partURL) {
                 try finalizeCacheFileAndAcquireLease(partURL: partURL, finalURL: finalURL)
                 pruneCache(protecting: finalURL)
@@ -778,16 +799,26 @@ enum FFmpegTranscoder {
     }
 
     private static func runAndValidate(ffmpegPath: String, arguments: [String], outputURL: URL) async throws -> Bool {
-        let (ok, _) = try await runProcess(ffmpegPath: ffmpegPath, arguments: arguments)
+        let (ok, _) = try await runProcess(
+            ffmpegPath: ffmpegPath,
+            arguments: arguments,
+            outputURLForActivity: outputURL
+        )
         guard ok else { return false }
         return await isAVFoundationPlayable(url: outputURL)
     }
 
-    private static func runProcess(ffmpegPath: String, arguments: [String]) async throws -> (Bool, String) {
+    static func runProcess(
+        ffmpegPath: String,
+        arguments: [String],
+        stallTimeoutSeconds: TimeInterval = defaultStallTimeoutSeconds,
+        outputURLForActivity: URL? = nil
+    ) async throws -> (Bool, String) {
         try Task.checkCancellation()
         let box = FFmpegProcessBox()
         let timedOutFlag = TimedOutFlag()
         let lowDiskFlag = TimedOutFlag()
+        let watchdog = ProgressWatchdog()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -795,19 +826,34 @@ enum FFmpegTranscoder {
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: ffmpegPath)
                     proc.arguments = arguments
+                    let outPipe = Pipe()
                     let errPipe = Pipe()
                     let collector = BoundedPipeCollector(limit: 65_536)
-                    proc.standardOutput = FileHandle.nullDevice
+                    proc.standardOutput = outPipe
                     proc.standardError = errPipe
 
-                    let timeoutWork = DispatchWorkItem {
-                        timedOutFlag.markTimedOut()
-                        box.cancel()
+                    let checkInterval = min(2.0, max(0.05, stallTimeoutSeconds / 4.0))
+                    let stallTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    stallTimer.schedule(deadline: .now() + checkInterval, repeating: checkInterval)
+                    var lastObservedSize: Int64 = -1
+                    var lastObservedMtime: TimeInterval = -1
+                    stallTimer.setEventHandler {
+                        if let outURL = outputURLForActivity,
+                           let attrs = try? FileManager.default.attributesOfItem(atPath: outURL.path) {
+                            let sz = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+                            let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? -1
+                            if sz != lastObservedSize || mt != lastObservedMtime {
+                                lastObservedSize = sz
+                                lastObservedMtime = mt
+                                watchdog.markActivity()
+                            }
+                        }
+                        if watchdog.elapsedSinceLastActivity() >= stallTimeoutSeconds {
+                            timedOutFlag.markTimedOut()
+                            box.cancel()
+                        }
                     }
-                    DispatchQueue.global(qos: .utility).asyncAfter(
-                        deadline: .now() + processTimeoutSeconds,
-                        execute: timeoutWork
-                    )
+                    stallTimer.resume()
 
                     let diskTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                     diskTimer.schedule(deadline: .now() + 5.0, repeating: 5.0)
@@ -820,8 +866,9 @@ enum FFmpegTranscoder {
                     diskTimer.resume()
 
                     defer {
-                        timeoutWork.cancel()
+                        stallTimer.cancel()
                         diskTimer.cancel()
+                        try? outPipe.fileHandleForReading.close()
                     }
 
                     do {
@@ -831,14 +878,28 @@ enum FFmpegTranscoder {
                             return
                         }
                         collector.startReading(from: errPipe)
+
+                        // Continuously drain stdout (-progress pipe:1) so FFmpeg never blocks on a full pipe and resets stall watchdog
+                        let progressDone = DispatchSemaphore(value: 0)
+                        let outHandle = outPipe.fileHandleForReading
+                        DispatchQueue.global(qos: .utility).async {
+                            defer { progressDone.signal() }
+                            while true {
+                                let chunk = outHandle.availableData
+                                if chunk.isEmpty { break }
+                                watchdog.markActivity()
+                            }
+                        }
+
                         proc.waitUntilExit()
+                        _ = progressDone.wait(timeout: .now() + 2.0)
                         let errData = collector.waitAndFinish()
                         let errText = String(data: errData, encoding: .utf8)?
                             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         if lowDiskFlag.isTimedOut {
                             continuation.resume(throwing: FFmpegError.conversionFailed("Not enough free disk space to continue conversion."))
                         } else if timedOutFlag.isTimedOut {
-                            continuation.resume(throwing: FFmpegError.conversionFailed("FFmpeg conversion timed out."))
+                            continuation.resume(throwing: FFmpegError.conversionFailed("FFmpeg conversion stalled without progress."))
                         } else if box.isCancelled {
                             continuation.resume(throwing: FFmpegError.cancelled)
                         } else {
@@ -851,6 +912,23 @@ enum FFmpegTranscoder {
             }
         } onCancel: {
             box.cancel()
+        }
+    }
+
+    private final class ProgressWatchdog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastActivity = Date().timeIntervalSinceReferenceDate
+
+        func markActivity() {
+            lock.lock()
+            lastActivity = Date().timeIntervalSinceReferenceDate
+            lock.unlock()
+        }
+
+        func elapsedSinceLastActivity() -> TimeInterval {
+            lock.lock()
+            defer { lock.unlock() }
+            return Date().timeIntervalSinceReferenceDate - lastActivity
         }
     }
 

@@ -2,22 +2,30 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "${MOSAICPLAY_SMOKE_BUILD:-0}" == "1" ]]; then
+  echo "ERROR: Refusing to package a release with MOSAICPLAY_SMOKE_BUILD=1." >&2
+  exit 1
+fi
 APP_PATH="$ROOT_DIR/MosaicPlay.app"
+VERSIONS_DIR="$ROOT_DIR/versions"
 SPARKLE_BIN="$ROOT_DIR/Vendor/Sparkle/bin"
 KEYCHAIN_ACCOUNT="mosaicplay"
 GITHUB_REPO="mariovwoensel/MosaicPlay"
 
+BUILD_STAGE_DIR=""
 if [[ "${1:-}" == "--build" ]]; then
   shift
+  BUILD_STAGE_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/mosaicplay-release-app.XXXXXX")"
+  APP_PATH="$BUILD_STAGE_DIR/MosaicPlay.app"
   if (( $# > 0 )); then
-    "$ROOT_DIR/scripts/build.sh" "$1"
+    "$ROOT_DIR/scripts/build.sh" --out "$APP_PATH" "$1"
   else
-    "$ROOT_DIR/scripts/build.sh"
+    "$ROOT_DIR/scripts/build.sh" --out "$APP_PATH"
   fi
 fi
 
 if [[ ! -d "$APP_PATH" || ! -f "$APP_PATH/Contents/Info.plist" ]]; then
-  echo "ERROR: MosaicPlay.app not found. Build it first with ./scripts/build.sh" >&2
+  echo "ERROR: MosaicPlay.app not found. Run ./scripts/release.sh --build <version> (or ./scripts/build.sh first)." >&2
   exit 1
 fi
 
@@ -31,7 +39,7 @@ fi
 APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.12." >&2
+  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.13." >&2
   exit 1
 fi
 
@@ -46,6 +54,13 @@ BACKUP_DIR=""
 RESTORE_FAILED=0
 cleanup() {
   rm -rf "$STAGING_DIR"
+  if [[ -n "$BUILD_STAGE_DIR" && -d "$BUILD_STAGE_DIR" ]]; then
+    LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [[ -x "$LSREG" && -d "$BUILD_STAGE_DIR/MosaicPlay.app" ]]; then
+      "$LSREG" -u "$BUILD_STAGE_DIR/MosaicPlay.app" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$BUILD_STAGE_DIR"
+  fi
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     if [[ -e "$BACKUP_DIR/prev" ]]; then
       if [[ ! -e "$RELEASE_DIR" ]] && (( RESTORE_FAILED == 0 )); then
@@ -71,7 +86,6 @@ echo "3/4 Generating Ed25519-signed appcast.xml for GitHub Release ${TAG}..."
   --account "$KEYCHAIN_ACCOUNT" \
   --maximum-deltas 0 \
   --download-url-prefix "https://github.com/${GITHUB_REPO}/releases/download/${TAG}/" \
-  --full-release-notes-url "https://github.com/${GITHUB_REPO}/releases" \
   --link "https://github.com/${GITHUB_REPO}" \
   "$STAGING_DIR"
 
@@ -92,6 +106,16 @@ if [[ -z "$ED_SIG" ]]; then
 fi
 
 "$SPARKLE_BIN/sign_update" --account "$KEYCHAIN_ACCOUNT" --verify "$STAGED_ZIP" "$ED_SIG"
+
+# Also archive a version-named .zip in versions/ (Launch Services ignores .zip archives)
+mkdir -p "$VERSIONS_DIR"
+ARCHIVE_ZIP="$VERSIONS_DIR/MosaicPlay ${APP_VERSION}.zip"
+if [[ ! -f "$ARCHIVE_ZIP" ]]; then
+  ARCHIVE_TMP="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/mosaicplay-archive.XXXXXX")"
+  cp -R "$APP_PATH" "$ARCHIVE_TMP/MosaicPlay ${APP_VERSION}.app"
+  /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$ARCHIVE_TMP/MosaicPlay ${APP_VERSION}.app" "$ARCHIVE_ZIP"
+  rm -rf "$ARCHIVE_TMP"
+fi
 
 # Publish staged release only after all signature and integrity checks succeed (with recoverable backup on double failure)
 if [[ -e "$RELEASE_DIR" ]]; then

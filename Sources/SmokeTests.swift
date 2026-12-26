@@ -33,13 +33,13 @@ extension MosaicWorkspaceController {
         var checks: [String: Bool] = [:]
         var skipped: [String] = []
 
-        // 1. Default layout is 2 Columns (leftmost), 15 total presets (6 top bar + 9 dropdown)
+        // 1. Default layout is 2 Columns (leftmost), 16 total presets (6 top bar + 10 dropdown)
         checks["default_layout_is_2col"] = (activePreset == .twoCol && BSPTree.collectLeaves(rootNode).count == 2)
         checks["layout_2col_is_leftmost_preset"] = (LayoutPreset.defaultOrder.first == .twoCol)
-        checks["preset_count_is_15"] = (LayoutPreset.allCases.count == 15)
-        checks["topbar_has_6_presets_and_menu_has_9"] = (
+        checks["preset_count_is_16"] = (LayoutPreset.allCases.count == 16)
+        checks["topbar_has_6_presets_and_menu_has_10"] = (
             toolbarHUD.topBarPresets == [.twoCol, .threeCol, .fourCol, .onePlusTwo, .onePlusFour, .twoByTwo] &&
-            toolbarHUD.menuPresets == [.onePlusTwoStacked, .twoRows, .centerStage, .cinemaThree, .centerCockpit, .threeByTwo, .fourByTwo, .threeByThree, .sixByTwo]
+            toolbarHUD.menuPresets == [.single, .onePlusTwoStacked, .twoRows, .centerStage, .cinemaThree, .centerCockpit, .threeByTwo, .fourByTwo, .threeByThree, .sixByTwo]
         )
 
         // 2. Menu Bar checks: Hide Others (⌥⌘H), New Window (⌘N), Window menu, About MosaicPlay
@@ -469,21 +469,30 @@ extension MosaicWorkspaceController {
             checks["avfoundation_async_duration_valid"] = (loadedDur > 0)
         }
 
-        // 9. Tile layout: 48pt full-width bars, 10px gap, Replace Video swap icon, Focus button, always-visible Replace Video on small tiles
+        // 9. Unified QuickTime Liquid Glass bar: 80pt tall with all 13 controls + native NSSlider + floating scrub bubble
         if let tile = firstTile, tile.filePath != nil {
             tile.applyHoverVisual(true)
-            let pillGap = tile.hoverTopBar.frame.minY - tile.hoverBottomBar.frame.maxY
-            checks["hover_pill_10px_above_progress_bar"] = (abs(pillGap - 10) <= 1)
-            checks["tile_bottom_bars_both_48pt_full_width"] = (
-                abs(tile.hoverTopBar.frame.height - 48) <= 1 &&
-                abs(tile.hoverBottomBar.frame.height - 56) <= 1 &&
-                abs(tile.hoverTopBar.frame.width - tile.hoverBottomBar.frame.width) <= 1 &&
-                abs(tile.hoverTopBar.frame.minX - tile.hoverBottomBar.frame.minX) <= 1
+            checks["unified_quicktime_bar_80pt_with_native_slider"] = (
+                abs(tile.hoverBottomBar.frame.height - 80) <= 1 &&
+                !tile.scrubSlider.isHidden &&
+                !tile.btnTilePlay.isHidden &&
+                tile.scrubBubble.isHidden
             )
             checks["replace_video_uses_swap_square_symbol"] = (VideoTileController.replaceVideoSymbol == "arrow.left.arrow.right.square")
             checks["tile_has_focus_button_visible"] = (!tile.btnFocus.isHidden)
             let visibleSeps = tile.hoverPillSeps.filter { !$0.isHidden }.count
-            checks["hover_pill_grouped_with_separators"] = (visibleSeps >= 3)
+            checks["hover_pill_grouped_with_separators"] = (visibleSeps >= 4)
+
+            // Verify floating Liquid Glass scrub time preview bubble appears above bar while scrubbing and hides on release
+            scrubbingTileId = tile.id
+            tile.beginScrub(fraction: 0.5)
+            let bubbleShownWhileScrubbing = (
+                !tile.scrubBubble.isHidden &&
+                tile.scrubBubble.frame.minY >= tile.hoverBottomBar.frame.maxY + 6
+            )
+            scrubbingTileId = nil
+            tile.endScrub(fraction: 0.5)
+            checks["scrub_time_preview_bubble_tracks_and_hides"] = (bubbleShownWhileScrubbing && tile.scrubBubble.isHidden)
 
             // Verify Replace Video stays visible on 360pt small tiles (1 Big + 2x2 Grid) AND ultra-narrow 140pt tiles!
             let origFrame = tile.view.frame
@@ -508,11 +517,10 @@ extension MosaicWorkspaceController {
                 )
                 manualHideActive = false
                 hoveredTileId = tile.id
-                tile.hoverTopBar.isHidden = true
                 tile.hoverBottomBar.isHidden = true
                 lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
                 refreshHoverState(overrideWindowMousePt: insideTileWinPt, forceAppActive: true)
-                checks["hover_controls_appear_when_video_loads_under_cursor"] = (!tile.hoverTopBar.isHidden && !tile.hoverBottomBar.isHidden)
+                checks["hover_controls_appear_when_video_loads_under_cursor"] = (!tile.hoverBottomBar.isHidden)
             }
 
             // 10. Zoom in, Zoom out, AND Reset Zoom button NEVER turns blue!
@@ -608,7 +616,7 @@ extension MosaicWorkspaceController {
             // 12. Single-click instant hide + cursor lockstep
             hideAllOverlaysImmediately(atTopDown: CGPoint(x: 200, y: 200))
             checks["single_click_hides_toolbar_controls_and_cursor"] = (
-                !toolbarVisible && tile.hoverTopBar.isHidden && tile.hoverBottomBar.isHidden && cursorHidden
+                !toolbarVisible && tile.hoverBottomBar.isHidden && tile.scrubBubble.isHidden && cursorHidden
             )
 
             // 13. Hovering on tile controls NEVER hides even after idle elapsed > 2.2s
@@ -616,19 +624,26 @@ extension MosaicWorkspaceController {
             hoveredTileId = tile.id
             tile.applyHoverVisual(true)
             let tileRect = layoutLeafRects[tile.id]!
-            let pillCenterLocal = CGPoint(x: tile.hoverTopBar.frame.midX, y: tile.hoverTopBar.frame.midY)
+            let pillCenterLocal = CGPoint(x: tile.hoverBottomBar.frame.midX, y: tile.hoverBottomBar.frame.midY)
             let winPtOverPill = NSPoint(x: tileRect.x + pillCenterLocal.x, y: (canvasView.bounds.height - (tileRect.y + tileRect.h)) + pillCenterLocal.y)
             lastMousePt = CGPoint(x: winPtOverPill.x, y: canvasView.bounds.height - winPtOverPill.y)
             lastMouseMoveTime = Date().timeIntervalSinceReferenceDate - 10.0
             refreshHoverState(overrideWindowMousePt: winPtOverPill, forceAppActive: true)
-            checks["controls_never_hide_when_cursor_on_them"] = (!tile.hoverTopBar.isHidden && !cursorHidden)
+            checks["controls_never_hide_when_cursor_on_them"] = (!tile.hoverBottomBar.isHidden && !cursorHidden)
 
             // 14. Idle on bare video area hides progress bar + controls + cursor together
             let bareWinPt = NSPoint(x: tileRect.x + tileRect.w * 0.5, y: canvasView.bounds.height - (tileRect.y + tileRect.h * 0.35))
             lastMousePt = CGPoint(x: bareWinPt.x, y: canvasView.bounds.height - bareWinPt.y)
             lastMouseMoveTime = Date().timeIntervalSinceReferenceDate - 10.0
             refreshHoverState(overrideWindowMousePt: bareWinPt, forceAppActive: true)
-            checks["idle_hides_controls_and_cursor_together"] = (tile.hoverBottomBar.isHidden && tile.hoverTopBar.isHidden && cursorHidden)
+            checks["idle_hides_controls_and_cursor_together"] = (tile.hoverBottomBar.isHidden && tile.scrubBubble.isHidden && cursorHidden)
+
+            // 14b. Expanded top-bar reveal zone shows top bar sooner (e.g. ~180pt from top on standard window)
+            let canvasH = canvasView.bounds.height
+            let midTopRevealPt = NSPoint(x: tileRect.x + tileRect.w * 0.5, y: canvasH - min(180, (canvasH * 0.24).rounded()))
+            lastMouseMoveTime = Date().timeIntervalSinceReferenceDate
+            refreshHoverState(overrideWindowMousePt: midTopRevealPt, forceAppActive: true)
+            checks["top_bar_reveals_early_in_expanded_top_zone"] = toolbarVisible
 
             // 15. Magnetic divider snap to video aspect width
             if let root = rootNode, root.kind == .split, let divInfo = layoutDividerRects[root.id] {
@@ -1587,7 +1602,8 @@ extension MosaicWorkspaceController {
                     pt1.imageLayer != nil &&
                     pt1.btnMute.isHidden &&
                     pt1.btnTilePlay.isHidden &&
-                    abs(pt1.hoverBottomBar.frame.height - 36) <= 1
+                    pt1.scrubSlider.isHidden &&
+                    abs(pt1.hoverBottomBar.frame.height - 48) <= 1
                 )
                 if let snapDir = snapshotDir {
                     saveViewSnapshot(pt1.view, to: "\(snapDir)/tile_photo_hovered.png")
@@ -1606,22 +1622,23 @@ extension MosaicWorkspaceController {
                 let focusRestoredOk = (pt1.fitMode == nil && pt1.effectiveFitMode == .fill)
                 checks["focus_mode_defaults_to_fit_and_restores_and_short_toast"] = (focusFitOk && focusRestoredOk)
 
-                // Photo -> Video replacement immediately restores full 56pt progress bar and controls
+                // Photo -> Video replacement immediately restores unified 80pt QuickTime bar and native NSSlider
                 if let sampleClip = videoPaths.first {
                     distributeVideos([sampleClip], targetTileId: pt1.id)
                     pt1.applyHoverVisual(true)
                     let restoredAfterPhoto = (
                         !pt1.isImage &&
                         !pt1.btnTilePlay.isHidden &&
-                        !pt1.scrubTrackLayer.isHidden &&
-                        abs(pt1.hoverBottomBar.frame.height - 56) <= 1
+                        !pt1.scrubSlider.isHidden &&
+                        abs(pt1.hoverBottomBar.frame.height - 80) <= 1
                     )
-                    checks["photo_replaced_by_video_restores_56pt_progress_bar"] = restoredAfterPhoto
+                    checks["photo_replaced_by_video_restores_80pt_quicktime_bar"] = restoredAfterPhoto
 
                     // Restore pt1 to photo for selective clear test
                     distributeVideos([testPhoto1.path], targetTileId: pt1.id)
                     distributeVideos([sampleClip], targetTileId: pt2.id)
-                    let leftEdgeSnapZero = (pt2.computeScrubSeconds(atBarX: 16, duration: 120) == 0.0 &&
+                    let sliderStart = pt2.scrubSlider.frame.minX
+                    let leftEdgeSnapZero = (pt2.computeScrubSeconds(atBarX: sliderStart + 2, duration: 120) == 0.0 &&
                                             pt2.computeScrubSeconds(atBarX: 2, duration: 120) == 0.0)
                     checks["scrub_left_edge_snaps_to_exact_zero"] = leftEdgeSnapZero
 
@@ -1691,7 +1708,7 @@ extension MosaicWorkspaceController {
                     sleepReleasedAfterClear
                 )
 
-                // Multi-window Play / Pause All pauses and resumes videos across all open windows
+                // Play / Pause All only affects the current window (leaving other open windows untouched)
                 if let sampleClip = videoPaths.first {
                     clearAllMedia()
                     globalPlaying = true
@@ -1700,11 +1717,11 @@ extension MosaicWorkspaceController {
                     playWin2.globalPlaying = true
                     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
                     toggleGlobalPlayPause()
-                    let pausedBoth = (!globalPlaying && !playWin2.globalPlaying)
+                    let pausedCurrentOnly = (!globalPlaying && playWin2.globalPlaying)
                     toggleGlobalPlayPause()
-                    let resumedBoth = (globalPlaying && playWin2.globalPlaying)
+                    let resumedCurrentOnly = (globalPlaying && playWin2.globalPlaying)
 
-                    // Entering Focus mode in Window 1 pauses Window 2; exiting Focus mode restores Window 2
+                    // Entering Focus mode in Window 1 still pauses Window 2; exiting Focus mode restores Window 2
                     let focusTile1 = BSPTree.collectLeaves(rootNode).first { tilesById[$0]?.filePath != nil }
                     var focusPausedWin2 = false
                     var focusRestoredWin2 = false
@@ -1715,7 +1732,7 @@ extension MosaicWorkspaceController {
                         focusRestoredWin2 = playWin2.globalPlaying
                     }
                     delegate.workspaceDidClose(playWin2)
-                    checks["multi_window_play_pause_controls_all_windows"] = (pausedBoth && resumedBoth)
+                    checks["play_pause_all_only_controls_current_window"] = (pausedCurrentOnly && resumedCurrentOnly)
                     checks["multi_window_focus_pauses_and_restores_other_windows"] = (focusPausedWin2 && focusRestoredWin2)
 
                     // Full-screen swipe quiet mode: progress bar, hover controls & top bar stay hidden until cursor moves
@@ -1725,7 +1742,7 @@ extension MosaicWorkspaceController {
                         let restPt = NSPoint(x: 180, y: canvasH - 40) // near top AND inside tile 1
                         isFullScreen = true
                         armFullScreenSwipeQuietMode(overrideWindowMousePt: restPt)
-                        let hiddenOnSwipe = (!toolbarVisible && hoveredTileId == nil && firstTile.hoverTopBar.isHidden && firstTile.hoverBottomBar.isHidden)
+                        let hiddenOnSwipe = (!toolbarVisible && hoveredTileId == nil && firstTile.hoverBottomBar.isHidden && firstTile.scrubBubble.isHidden)
                         // Stationary refresh & tiny 1px jitter must NOT reveal overlays
                         refreshHoverState(overrideWindowMousePt: NSPoint(x: restPt.x + 1, y: restPt.y), forceAppActive: true)
                         let stayedHiddenBeforeMove = (!toolbarVisible && hoveredTileId == nil && firstTile.hoverBottomBar.isHidden && awaitingCursorMoveAfterFullScreenSwitch)
@@ -1740,7 +1757,7 @@ extension MosaicWorkspaceController {
                     }
                 } else {
                     skipped.append(contentsOf: [
-                        "multi_window_play_pause_controls_all_windows",
+                        "play_pause_all_only_controls_current_window",
                         "multi_window_focus_pauses_and_restores_other_windows",
                         "fullscreen_swipe_keeps_hud_hidden_until_cursor_moves"
                     ])
@@ -1833,16 +1850,215 @@ extension MosaicWorkspaceController {
             p4Outcome?.missingPaths == [p4FakePath]
         )
         if #available(macOS 26.0, *), let firstTile = tilesById.values.first {
-            let topGlass = firstTile.hoverTopBar as? NSGlassEffectView
             let bottomGlass = firstTile.hoverBottomBar as? NSGlassEffectView
+            let bubbleGlass = firstTile.scrubBubble as? NSGlassEffectView
             let dropGlass = firstTile.dropPill as? NSGlassEffectView
             checks["native_liquid_glass_regular_tile_surfaces"] = (
-                topGlass?.style == .regular &&
                 bottomGlass?.style == .regular &&
+                bubbleGlass?.style == .regular &&
                 dropGlass?.style == .regular &&
-                topGlass?.contentView === firstTile.hoverTopBarContent &&
-                bottomGlass?.contentView === firstTile.hoverBottomBarContent
+                bottomGlass?.contentView === firstTile.hoverBottomBarContent &&
+                bubbleGlass?.contentView === firstTile.scrubBubbleContent
             )
+        }
+
+        // 25. Arrow-key skip & customizable Skip Interval submenu + settings persistence
+        let playbackSubmenu = NSApp.mainMenu?.item(withTitle: "Playback")?.submenu
+        let skipSubmenu = playbackSubmenu?.item(withTitle: "Skip Interval")?.submenu
+        let skipMenuOk = (
+            playbackSubmenu?.item(withTitle: "Skip Backward (←)") != nil &&
+            playbackSubmenu?.item(withTitle: "Skip Forward (→)") != nil &&
+            skipSubmenu != nil &&
+            skipSubmenu?.item(withTitle: "5 seconds") != nil &&
+            skipSubmenu?.item(withTitle: "Custom…") != nil
+        )
+        let prevSkip = delegate.skipIntervalSeconds
+        delegate.setSkipIntervalSeconds(7.5, persist: false)
+        let exportedSkipDoc = exportSettingsDocument()
+        delegate.setSkipIntervalSeconds(SkipIntervalStore.defaultSeconds, persist: false)
+        applyImportedSettings(exportedSkipDoc, defaults: UserDefaults(suiteName: "com.mosaicplay.smoketest.skip.\(UUID().uuidString)") ?? .standard)
+        let skipSettingsRoundTrip = (
+            abs(delegate.skipIntervalSeconds - 7.5) < 0.001 &&
+            SkipIntervalStore.format(7.5) == "7.5s" &&
+            SkipIntervalStore.format(5.0) == "5s" &&
+            SkipIntervalStore.sanitize(0.1) == SkipIntervalStore.minSeconds &&
+            SkipIntervalStore.sanitize(9999) == SkipIntervalStore.maxSeconds
+        )
+        delegate.setSkipIntervalSeconds(prevSkip, persist: false)
+        checks["skip_interval_menu_and_settings_roundtrip"] = (skipMenuOk && skipSettingsRoundTrip)
+
+        if let sampleClip = videoPaths.first {
+            applyPreset(.single, announce: false)
+            clearAllMedia()
+            distributeVideos([sampleClip], targetTileId: nil)
+            if let vId = activeVideoTileId(), let vTile = tilesById[vId] {
+                vTile.lastKnownDuration = 60.0
+                _ = vTile.skip(bySeconds: 20.0)
+                delegate.setSkipIntervalSeconds(5.0, persist: false)
+                let fwdTime = skipActiveVideo(forward: true)
+                let fwdToastOk = toastHUD.message.hasPrefix("+5s •")
+                delegate.setSkipIntervalSeconds(12.0, persist: false)
+                let backTime = skipActiveVideo(forward: false)
+                let backToastOk = toastHUD.message.hasPrefix("-12s •")
+                let clampedZero = vTile.skip(bySeconds: -999.0)
+                delegate.setSkipIntervalSeconds(prevSkip, persist: false)
+                checks["arrow_key_skip_active_video_and_custom_interval"] = (
+                    fwdTime != nil && abs(fwdTime! - 25.0) < 0.25 && fwdToastOk &&
+                    backTime != nil && abs(backTime! - 13.0) < 0.25 && backToastOk &&
+                    clampedZero == 0.0
+                )
+
+                // Activating Focus mode while in Floating Grid (PiP) expands out of PiP into full view,
+                // and exiting Focus mode returns back to PiP automatically
+                enterFloatingGrid(animate: false)
+                let wasInPiP = isFloatingGrid
+                enterFocusMode(tileId: vId)
+                let expandedToFullFocus = (
+                    wasInPiP &&
+                    !isFloatingGrid &&
+                    focusedTileId == vId &&
+                    mainWindow.level == .normal &&
+                    mainWindow.standardWindowButton(.closeButton)?.isHidden == false &&
+                    toastHUD.message == "Focus Activated"
+                )
+                exitFocusMode(announce: true)
+                let returnedToPiP = (
+                    isFloatingGrid &&
+                    focusedTileId == nil &&
+                    mainWindow.level == .floating &&
+                    toastHUD.message == "Returned to Floating Grid"
+                )
+                exitFloatingGrid(animate: false)
+                checks["focus_from_floating_grid_exits_pip_to_full_view"] = (expandedToFullFocus && returnedToPiP)
+            } else {
+                checks["arrow_key_skip_active_video_and_custom_interval"] = false
+                checks["focus_from_floating_grid_exits_pip_to_full_view"] = false
+            }
+            applyPreset(.twoCol, announce: false)
+        } else {
+            skipped.append("arrow_key_skip_active_video_and_custom_interval")
+            skipped.append("focus_from_floating_grid_exits_pip_to_full_view")
+        }
+
+        // 26. Claude 13.12 review regression checks (#1, #2, #3, #8, #10, #11)
+        // #1: Duplicate tile IDs rejected without trap + atomic multi-window import
+        let dupTileJSON = """
+        {"type":"mosaicplay-grid","version":1,"globalFitMode":"fill","gapPx":0,"globalRate":1,"layout":{"kind":"leaf","id":"a"},"tiles":[{"id":"a","muted":false,"zoom":1,"panX":0,"panY":0,"rate":1},{"id":" a ","muted":false,"zoom":1,"panX":0,"panY":0,"rate":1}]}
+        """
+        var dupRejectedCleanly = false
+        if let dupDoc = try? MosaicPlayDocumentCodec.decodeGrid(from: Data(dupTileJSON.utf8)) {
+            do { _ = try applyImportedGrid(dupDoc) } catch { dupRejectedCleanly = true }
+        }
+        checks["review1_duplicate_tile_ids_rejected_cleanly"] = dupRejectedCleanly
+
+        // #11: Hour formatting, swapTiles leaf cache sync, fullscreen fail reset, and key-repeat guard
+        let hourFmtOk = (MediaFiles.formatTime(11103) == "3:05:03" && MediaFiles.formatTime(125) == "2:05")
+        applyPreset(.twoCol, announce: false)
+        let swapLeaves = cachedLeafIds
+        var swapCacheOk = false
+        if swapLeaves.count == 2 {
+            swapTiles(swapLeaves[0], swapLeaves[1])
+            swapCacheOk = (cachedLeafIds == BSPTree.collectLeaves(rootNode) && cachedLeafIds == [swapLeaves[1], swapLeaves[0]])
+        }
+        transitioningFullScreen = true
+        windowDidFailToEnterFullScreen(mainWindow)
+        let fsFailEnterReset = !transitioningFullScreen
+        transitioningFullScreen = true
+        windowDidFailToExitFullScreen(mainWindow)
+        let fsFailExitReset = !transitioningFullScreen
+        checks["review11_format_hour_swap_cache_and_fs_fail"] = (hourFmtOk && swapCacheOk && fsFailEnterReset && fsFailExitReset)
+
+        // #8: Converting tile exposes Cancel button & cancels cleanly
+        if let firstId = cachedLeafIds.first, let t = tilesById[firstId] {
+            t.setLoadingVisible(true, filename: "sample.mkv")
+            let cancelVisible = (!t.loadingOverlay.isHidden && !t.loadingCancelButton.isHidden)
+            tileDidRequestCancelConversion(firstId)
+            checks["review8_converting_tile_cancel_clears_cleanly"] = (cancelVisible && t.loadingOverlay.isHidden && t.filePath == nil)
+        } else {
+            checks["review8_converting_tile_cancel_clears_cleanly"] = false
+        }
+
+        // #3: Stall timeout allows progressing process past limit and kills silent stalled process
+        let tmpBinDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-stall-test-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpBinDir, withIntermediateDirectories: true)
+        let progScript = tmpBinDir.appendingPathComponent("progress.sh")
+        let stallScript = tmpBinDir.appendingPathComponent("stall.sh")
+        try? "#!/bin/sh\nfor i in 1 2 3 4 5 6; do echo \"out_time_ms=$i\"; sleep 0.1; done\nexit 0\n".write(to: progScript, atomically: true, encoding: .utf8)
+        try? "#!/bin/sh\nsleep 5\nexit 0\n".write(to: stallScript, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: progScript.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stallScript.path)
+        var progressPassed = false
+        var stalledKilled = false
+        var stallDone = false
+        Task { @MainActor in
+            if let (ok, _) = try? await FFmpegTranscoder.runProcess(ffmpegPath: progScript.path, arguments: [], stallTimeoutSeconds: 0.35) {
+                progressPassed = ok
+            }
+            do {
+                _ = try await FFmpegTranscoder.runProcess(ffmpegPath: stallScript.path, arguments: [], stallTimeoutSeconds: 0.35)
+            } catch {
+                stalledKilled = true
+            }
+            stallDone = true
+        }
+        let stallDeadline = Date().addingTimeInterval(4.0)
+        while !stallDone && Date() < stallDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        try? FileManager.default.removeItem(at: tmpBinDir)
+        checks["review3_ffmpeg_stall_timeout_progress_and_hang"] = (progressPassed && stalledKilled)
+
+        // #2 (shuffle) + #10 (two-window Focus) + #11 (key repeat ignore on Space)
+        if let sampleClip = videoPaths.first {
+            // Key repeat on Space must be ignored
+            applyPreset(.twoCol, announce: false)
+            clearAllMedia()
+            globalPlaying = true
+            distributeVideos([sampleClip], targetTileId: nil)
+            if let repSpace = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: mainWindow.windowNumber, context: nil,
+                characters: " ", charactersIgnoringModifiers: " ", isARepeat: true, keyCode: 49
+            ) {
+                handleKeyDown(repSpace)
+                checks["review11_space_key_repeat_ignored"] = globalPlaying
+            } else {
+                checks["review11_space_key_repeat_ignored"] = false
+            }
+
+            // #10: Focus in Window A then Window B, exit A then B -> both playing
+            let winB = delegate.openNewWindow(withPaths: [sampleClip], activate: false)
+            winB.globalPlaying = true
+            globalPlaying = true
+            if let aTile = loadedTiles.first?.id, let bTile = winB.loadedTiles.first?.id {
+                enterFocusMode(tileId: aTile)
+                winB.enterFocusMode(tileId: bTile)
+                exitFocusMode(announce: false)
+                winB.exitFocusMode(announce: false)
+                checks["review10_two_window_focus_exit_restores_both"] = (globalPlaying && winB.globalPlaying)
+            } else {
+                checks["review10_two_window_focus_exit_restores_both"] = false
+            }
+            delegate.workspaceDidClose(winB)
+
+            // #2: Shuffle with a photo + video gives audio to the video
+            let tmpImg = FileManager.default.temporaryDirectory.appendingPathComponent("mp-shuf-\(UUID().uuidString).png")
+            if let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: tmpImg)
+                clearAllMedia()
+                videoPool = [tmpImg.path, sampleClip]
+                shuffleFromPool()
+                let audibleVideos = loadedTiles.filter { !$0.isImage && !$0.muted }.count
+                checks["review2_shuffle_with_photo_keeps_video_audible"] = (audibleVideos == 1)
+                try? FileManager.default.removeItem(at: tmpImg)
+            } else {
+                checks["review2_shuffle_with_photo_keeps_video_audible"] = false
+            }
+        } else {
+            skipped.append("review11_space_key_repeat_ignored")
+            skipped.append("review10_two_window_focus_exit_restores_both")
+            skipped.append("review2_shuffle_with_photo_keeps_video_audible")
         }
 
         cleanupResources(saveWindowPrefs: false)
