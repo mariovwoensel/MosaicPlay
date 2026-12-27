@@ -268,7 +268,7 @@ final class MosaicTileView: NSView {
 
         // Clicks on the lower scrubber area outside the slider itself still snap/scrub smoothly
         if !ctrl.isImage, !ctrl.hoverBottomBar.isHidden,
-           barPt.x >= 0, barPt.x <= bW, barPt.y >= 0, barPt.y <= 32 {
+           barPt.x >= 0, barPt.x <= bW, barPt.y >= 0, barPt.y <= 29 {
             delegate.tileDidWakeHUD()
             delegate.scrubbingTileId = ctrl.id
             ctrl.beginScrub(atBarX: barPt.x)
@@ -687,8 +687,8 @@ final class VideoTileController: NSObject {
 
         let darkFallback = NSColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 0.88)
         let bottomSurface = TileUIFactory.makeGlassSurface(
-            frame: NSRect(x: 0, y: 0, width: 420, height: 80),
-            glassCornerRadius: 22,
+            frame: NSRect(x: 0, y: 0, width: 420, height: 70),
+            glassCornerRadius: 20,
             fallbackCornerRadius: 18,
             fallbackBackground: darkFallback
         )
@@ -1837,16 +1837,16 @@ final class VideoTileController: NSObject {
         emptyClose.frame = NSRect(x: 62, y: 1, width: 26, height: 26)
         emptyClose.isHidden = !showClose
 
-        // Unified QuickTime-style Liquid Glass bar: 80pt tall for videos (controls row + native NSSlider row), 48pt pill for photos
+        // Unified QuickTime-style Liquid Glass bar: 70pt tall for videos (tight controls row + native NSSlider row), 48pt pill for photos
         let bInset: CGFloat = 10
         let bW = max(0, w - bInset * 2)
-        let bH: CGFloat = isImage ? 48 : 80
+        let bH: CGFloat = isImage ? 48 : 70
         hoverBottomBar.frame = NSRect(x: bInset, y: bleedBottom + bInset, width: bW, height: bH)
         if hoverBottomBarContent !== hoverBottomBar {
             hoverBottomBarContent.frame = hoverBottomBar.bounds
         }
         if #available(macOS 26.0, *), let glass = hoverBottomBar as? NSGlassEffectView {
-            glass.cornerRadius = isImage ? 24 : 22
+            glass.cornerRadius = isImage ? 24 : 20
         } else {
             hoverBottomBar.layer?.cornerRadius = isImage ? 24 : 18
         }
@@ -2013,8 +2013,8 @@ final class VideoTileController: NSObject {
             if gIdx < sepCount { contentW += sepStride }
         }
 
-        let rowBaseY: CGFloat = isImage ? 0 : 36
-        let rowH: CGFloat = isImage ? bH : (bH - rowBaseY)
+        let rowBaseY: CGFloat = isImage ? 0 : 30
+        let rowH: CGFloat = isImage ? bH : (bH - rowBaseY - 4)
         var curX = max(8, ((bW - contentW) * 0.5).rounded())
         let btnY = (rowBaseY + (rowH - btnSz) * 0.5).rounded()
         let sepY = (rowBaseY + (rowH - sepH) * 0.5).rounded()

@@ -12,6 +12,29 @@ SPARKLE_BIN="$ROOT_DIR/Vendor/Sparkle/bin"
 KEYCHAIN_ACCOUNT="mosaicplay"
 GITHUB_REPO="mariovwoensel/MosaicPlay"
 
+# Non-blocking check for newer official Sparkle releases before building/packaging
+check_sparkle_update() {
+  local pinned latest
+  pinned="$(sed -n 's/^SPARKLE_VER="\([^"]*\)"/\1/p' "$ROOT_DIR/scripts/setup_sparkle.sh" | head -n 1)"
+  [[ -z "$pinned" ]] && return 0
+  latest="$(/usr/bin/curl -fsSL --max-time 3 -H "User-Agent: MosaicPlay-Release-Check" \
+    "https://api.github.com/repos/sparkle-project/Sparkle/releases/latest" 2>/dev/null \
+    | /usr/bin/python3 -c 'import json, sys
+try:
+    tag = json.load(sys.stdin).get("tag_name", "").lstrip("v")
+    print(tag)
+except Exception:
+    pass' 2>/dev/null || true)"
+  if [[ -n "$latest" ]]; then
+    if [[ "$latest" != "$pinned" ]]; then
+      echo "NOTE: Sparkle ${latest} is available (currently using ${pinned}): https://github.com/sparkle-project/Sparkle/releases/latest"
+    else
+      echo "Sparkle ${pinned} is up to date."
+    fi
+  fi
+}
+check_sparkle_update
+
 BUILD_STAGE_DIR=""
 if [[ "${1:-}" == "--build" ]]; then
   shift
@@ -39,7 +62,7 @@ fi
 APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.13." >&2
+  echo "ERROR: Invalid CFBundleShortVersionString '$APP_VERSION'. Expected numeric format like 13.14." >&2
   exit 1
 fi
 

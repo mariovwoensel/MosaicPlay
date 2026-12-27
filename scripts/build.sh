@@ -28,10 +28,10 @@ while (( $# > 0 )); do
       ;;
   esac
 done
-APP_VERSION="${APP_VERSION:-13.13}"
+APP_VERSION="${APP_VERSION:-13.14}"
 VERSION_PATTERN='^[0-9]+([.][0-9]+)*$'
 if [[ ! "$APP_VERSION" =~ $VERSION_PATTERN ]]; then
-  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.13." >&2
+  echo "ERROR: Invalid APP_VERSION '$APP_VERSION'. Expected numeric format like 13.14." >&2
   exit 1
 fi
 VERSIONS_DIR="$ROOT_DIR/versions"

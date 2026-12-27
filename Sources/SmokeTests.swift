@@ -469,11 +469,11 @@ extension MosaicWorkspaceController {
             checks["avfoundation_async_duration_valid"] = (loadedDur > 0)
         }
 
-        // 9. Unified QuickTime Liquid Glass bar: 80pt tall with all 13 controls + native NSSlider + floating scrub bubble
+        // 9. Unified QuickTime Liquid Glass bar: 70pt tall with all 13 controls + native NSSlider + floating scrub bubble
         if let tile = firstTile, tile.filePath != nil {
             tile.applyHoverVisual(true)
-            checks["unified_quicktime_bar_80pt_with_native_slider"] = (
-                abs(tile.hoverBottomBar.frame.height - 80) <= 1 &&
+            checks["unified_quicktime_bar_70pt_with_native_slider"] = (
+                abs(tile.hoverBottomBar.frame.height - 70) <= 1 &&
                 !tile.scrubSlider.isHidden &&
                 !tile.btnTilePlay.isHidden &&
                 tile.scrubBubble.isHidden
@@ -1622,7 +1622,7 @@ extension MosaicWorkspaceController {
                 let focusRestoredOk = (pt1.fitMode == nil && pt1.effectiveFitMode == .fill)
                 checks["focus_mode_defaults_to_fit_and_restores_and_short_toast"] = (focusFitOk && focusRestoredOk)
 
-                // Photo -> Video replacement immediately restores unified 80pt QuickTime bar and native NSSlider
+                // Photo -> Video replacement immediately restores unified 70pt QuickTime bar and native NSSlider
                 if let sampleClip = videoPaths.first {
                     distributeVideos([sampleClip], targetTileId: pt1.id)
                     pt1.applyHoverVisual(true)
@@ -1630,9 +1630,9 @@ extension MosaicWorkspaceController {
                         !pt1.isImage &&
                         !pt1.btnTilePlay.isHidden &&
                         !pt1.scrubSlider.isHidden &&
-                        abs(pt1.hoverBottomBar.frame.height - 80) <= 1
+                        abs(pt1.hoverBottomBar.frame.height - 70) <= 1
                     )
-                    checks["photo_replaced_by_video_restores_80pt_quicktime_bar"] = restoredAfterPhoto
+                    checks["photo_replaced_by_video_restores_70pt_quicktime_bar"] = restoredAfterPhoto
 
                     // Restore pt1 to photo for selective clear test
                     distributeVideos([testPhoto1.path], targetTileId: pt1.id)
